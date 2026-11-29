@@ -49,6 +49,20 @@ const factoryCheck = S.Shell.Test({
   timeout: "1m"
 })
 
+const manualUphillCheck = S.Shell.Test({
+  bin: node,
+  args: ["--test", ".smithers/scripts/manual-uphill.test.mjs"],
+  data: [
+    S.file("scripts/manual-uphill.test.mjs"),
+    S.file("FACTORY.ts"),
+    S.file("factory.json"),
+    S.file("flows/uphill/flow.ts"),
+    S.file("package.json"),
+    S.file("package-lock.json")
+  ],
+  timeout: "1m"
+})
+
 // Validates the personalized multi-audience .smithers/home.json (maintainer,
 // contributor, everyone) against the @smthrs/views Home contract and copy rules.
 const homeCheck = S.Shell.Test({
@@ -125,6 +139,7 @@ export const Package = S.Package({
     "factory-sources": factorySources,
     docsSiteSources,
     "factory-check": factoryCheck,
+    "manual-uphill-check": manualUphillCheck,
     "home-check": homeCheck,
     "trust-policy-check": trustPolicyCheck,
     "wiki-check": wikiCheck,
