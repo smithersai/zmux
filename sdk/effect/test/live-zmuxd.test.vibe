@@ -1,0 +1,212 @@
+import { describe, expect, it } from "@effect/vitest"
+import {
+  ZmuxClient,
+  ZmuxConnectionError,
+  ZmuxNotFoundError,
+  ZmuxPermissionError
+} from "../src/index.ts"
+import { decodeUtf8 } from "../src/internal/wire.ts"
+import {
+  findZmuxdBinary,
+  startIsolatedZmuxd,
+  startLiveWsBridge
+} from "./live-zmuxd-helper.ts"
+
+const zmuxdBin = findZmuxdBinary()
+
+describe("Live zmuxd integration (UNIX socket + WebSocket bridge)", () => {
+  it.live("fails with ZmuxConnectionError when connecting to a nonexistent UNIX socket") {
+    const layer = ZmuxClient.unix("/tmp/zfx-does-not-exist-999999.sock", {
+      connectTimeoutMs: 500
+    })
+
+    const res = exit(() => {
+      provide layer {
+        return ZmuxClient.ping()
+      }
+    })
+    expect(Exit.isFailure(res)).toBe(true)
+    if (res is Exit.Failure(let cause)) {
+      expect(Cause.squash(cause) instanceof ZmuxConnectionError).toBe(true)
+    }
+  }
+
+  if (zmuxdBin !== null) {
+    it.live("exercises full ZmuxClient lifecycle over a real isolated zmuxd UNIX socket") {
+      const fixture = sync(async (bin) => startIsolatedZmuxd(bin), zmuxdBin)
+      try {
+        const layer = ZmuxClient.unix(fixture.socketPath)
+
+        provide layer {
+          // 1. Daemon ping & snapshot
+          const ping = ZmuxClient.ping()
+          expect(ping.socketPath).toBe(fixture.socketPath)
+          expect(ping.sessions).toBe(0)
+
+          const initialSnap = ZmuxClient.snapshot()
+          expect(initialSnap.sessions.length).toBe(0)
+
+          // 2. Not-found error mapping against real zmuxd
+          const nfExit = exit(ZmuxClient.sessionInfo("nonexistent-pane"))
+          expect(Exit.isFailure(nfExit)).toBe(true)
+          if (nfExit is Exit.Failure(let cause)) {
+            expect(Cause.squash(cause) instanceof ZmuxNotFoundError).toBe(true)
+          }
+
+          // 3. Create session with interactive shell
+          const created = ZmuxClient.createSession({
+            name: "effect-e2e",
+            shell: "/bin/sh",
+            rows: 24,
+            cols: 80
+          })
+          expect(created.state).toBe("running")
+          expect(created.paneId.length).toBeGreaterThan(0)
+
+          const listed = ZmuxClient.listSessions()
+          expect(listed.some((s) => s.paneId === created.paneId)).toBe(true)
+
+          const info = ZmuxClient.sessionInfo(created.paneId)
+          expect(info.id).toBe(created.paneId)
+
+          // 4. pane.exec + session.screen + session.capture (plain & cells) + resize
+          const execRes = ZmuxClient.execPane(created.paneId, "printf 'HELLO_EFFECT_42'", {
+            timeoutMs: 5_000
+          })
+          expect(execRes.exitCode).toBe(0)
+          expect(execRes.output).toContain("HELLO_EFFECT_42")
+
+          const screen = ZmuxClient.screen(created.paneId, {
+            includeCells: true,
+            includeAnsiRestore: true
+          })
+          expect(screen.rows).toBe(24)
+          expect(screen.cols).toBe(80)
+          expect(screen.text).toContain("HELLO_EFFECT_42")
+          expect(screen.cells !== undefined).toBe(true)
+
+          const capturedPlain = ZmuxClient.capture(created.paneId, {
+            lines: 50,
+            format: "plain"
+          })
+          expect(capturedPlain.text).toContain("HELLO_EFFECT_42")
+
+          const capturedCells = ZmuxClient.capture(created.paneId, { format: "cells" })
+          expect(capturedCells.cells !== undefined).toBe(true)
+
+          expect((ZmuxClient.resize(created.paneId, 100, 30)).ok).toBe(true)
+
+          // 5. Window & pane split / zoom / rename / close
+          const split = ZmuxClient.splitPane({
+            paneId: created.paneId,
+            axis: "horizontal",
+            shell: "/bin/sh"
+          })
+          expect(split.paneId).not.toBe(created.paneId)
+
+          const zoomed = ZmuxClient.zoomPane(split.paneId, true)
+          expect(zoomed.sessions[0]?.windows[0]?.zoomedPaneId).toBe(split.paneId)
+
+          const newWin = ZmuxClient.newWindow({
+            sessionId: created.sessionId,
+            name: "second",
+            shell: "/bin/sh"
+          })
+          ZmuxClient.renameWindow(newWin.windowId, "logs")
+          ZmuxClient.selectWindow(newWin.windowId)
+          ZmuxClient.closeWindow(newWin.windowId, { force: true })
+          ZmuxClient.closePane(split.paneId, { force: true })
+
+          ZmuxClient.renameSession(created.sessionId, "effect-renamed")
+
+          // 6. Scoped attach: live PTY output stream + readOnly viewer enforcement + automatic detach
+          Effect.scoped {
+            const attached = ZmuxClient.attach(created.paneId, {
+              rows: 24,
+              cols: 80,
+              readOnly: true
+            })
+            expect(attached.isReadOnly()).toBe(true)
+
+            // Verify real client shows up in client.list as readOnly
+            const clients = ZmuxClient.listClients()
+            const mine = clients.find((c) => c.id === attached.clientId)
+            expect(mine?.readOnly).toBe(true)
+
+            // Viewer write is blocked with ZmuxPermissionError
+            const roWrite = exit(attached.write("echo nope\n"))
+            expect(Exit.isFailure(roWrite)).toBe(true)
+            if (roWrite is Exit.Failure(let cause)) {
+              expect(Cause.squash(cause) instanceof ZmuxPermissionError).toBe(true)
+            }
+
+            // Promote to writable driver via real client.setMode RPC
+            const promoted = attached.setReadOnly(false)
+            expect(promoted.readOnly).toBe(false)
+            expect(attached.isReadOnly()).toBe(false)
+
+            // Start reading live output stream, then write marker to PTY
+            const outputFiber = fork Stream.runCollect(attached.output.take(2))
+            yieldNow()
+
+            attached.write("printf 'STREAM_MARKER_99\\n'\n")
+            const waited = ZmuxClient.waitPane(created.paneId, {
+              pattern: "STREAM_MARKER_99",
+              timeoutMs: 5_000
+            })
+            expect(waited.matched).toBe(true)
+
+            const chunks = join outputFiber
+            const text = sync((cs) => cs.map((c) => decodeUtf8(c)).join(""), chunks)
+            expect(text.length).toBeGreaterThan(0)
+          }
+
+          // After exiting attach Scope, client.detach ran automatically
+          const remainingClients = ZmuxClient.listClients()
+          expect(remainingClients.length).toBe(0)
+
+          // 7. Signal & terminate
+          const sigRes = ZmuxClient.signalPane(created.paneId, "SIGCONT")
+          expect(sigRes.ok).toBe(true)
+
+          const termRes = ZmuxClient.terminateSession(created.paneId)
+          expect(termRes.ok).toBe(true)
+        }
+      } finally {
+        sync(async (f) => f.stop(), fixture)
+      }
+    }
+
+    it.live("connects ZmuxClient.webSocket through a live zmux-ws bridge to real zmuxd") {
+      const fixture = sync(async (bin) => startIsolatedZmuxd(bin), zmuxdBin)
+      const bridge = sync(async (sp) => startLiveWsBridge(sp), fixture.socketPath)
+      try {
+        const wsLayer = ZmuxClient.webSocket(bridge.wsUrl, {
+          token: bridge.token
+        })
+
+        provide wsLayer {
+          const ping = ZmuxClient.ping()
+          expect(ping.socketPath).toBe(fixture.socketPath)
+
+          const created = ZmuxClient.createSession({
+            name: "ws-live",
+            shell: "/bin/sh",
+            rows: 24,
+            cols: 80
+          })
+          const execRes = ZmuxClient.execPane(created.paneId, "printf 'WS_BRIDGE_OK'", {
+            timeoutMs: 5_000
+          })
+          expect(execRes.exitCode).toBe(0)
+          expect(execRes.output).toContain("WS_BRIDGE_OK")
+
+          ZmuxClient.terminateSession(created.paneId)
+        }
+      } finally {
+        sync(async (b) => b.close(), bridge)
+        sync(async (f) => f.stop(), fixture)
+      }
+    }
+  }
+})

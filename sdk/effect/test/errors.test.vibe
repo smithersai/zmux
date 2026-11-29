@@ -1,0 +1,113 @@
+import { describe, expect, it } from "@effect/vitest"
+import {
+  ZmuxConnectionError,
+  ZmuxNotFoundError,
+  ZmuxPermissionError,
+  ZmuxProtocolError,
+  ZmuxRpcError,
+  ZmuxTimeoutError,
+  mapRpcError,
+  type ZmuxError
+} from "../src/index.ts"
+
+describe("Errors", () => {
+  it.effect("constructs all 6 tagged error classes with distinct _tag values") {
+    const errors: ReadonlyArray<ZmuxError> = [
+      new ZmuxConnectionError({ message: "connect failed", endpoint: "/tmp/s.sock", code: "ENOENT" }),
+      new ZmuxRpcError({ code: -32602, message: "InvalidParams", method: "session.create", kind: "invalid_params" }),
+      new ZmuxNotFoundError({ message: "PaneNotFound", method: "pane.close", target: "pane-9", code: -32000 }),
+      new ZmuxPermissionError({ message: "read-only client", method: "session.send", clientId: "c-1", target: "pane-1" }),
+      new ZmuxTimeoutError({ message: "timed out", timeoutMs: 2500, operation: "pane.wait" }),
+      new ZmuxProtocolError({ message: "bad frame", method: "daemon.ping", detail: "frame_too_large" })
+    ]
+
+    expect(errors.map((e) => e._tag)).toEqual([
+      "ZmuxConnectionError",
+      "ZmuxRpcError",
+      "ZmuxNotFoundError",
+      "ZmuxPermissionError",
+      "ZmuxTimeoutError",
+      "ZmuxProtocolError"
+    ])
+  }
+
+  it.effect("maps JSON-RPC errors into narrow typed ZmuxError variants") {
+    const notFound = mapRpcError({
+      code: -32000,
+      message: "PaneNotFound",
+      method: "session.info",
+      data: { kind: "not_found" },
+      target: "pane-404"
+    })
+    expect(notFound._tag).toBe("ZmuxNotFoundError")
+    if (notFound is ZmuxNotFoundError) {
+      expect(notFound.target).toBe("pane-404")
+      expect(notFound.method).toBe("session.info")
+    }
+
+    const permByKind = mapRpcError({
+      code: -32000,
+      message: "Write rejected",
+      method: "session.send",
+      data: { kind: "read_only" },
+      clientId: "client-1"
+    })
+    expect(permByKind._tag).toBe("ZmuxPermissionError")
+
+    const permByCode = mapRpcError({
+      code: -32001,
+      message: "Forbidden",
+      method: "session.resize"
+    })
+    expect(permByCode._tag).toBe("ZmuxPermissionError")
+
+    const timedOut = mapRpcError({
+      code: -32000,
+      message: "Request timed out",
+      method: "pane.wait",
+      data: { kind: "timeout", timeoutMs: 1200 }
+    })
+    expect(timedOut._tag).toBe("ZmuxTimeoutError")
+    if (timedOut is ZmuxTimeoutError) {
+      expect(timedOut.timeoutMs).toBe(1200)
+      expect(timedOut.operation).toBe("pane.wait")
+    }
+
+    const parseErr = mapRpcError({
+      code: -32700,
+      message: "ParseError",
+      data: { kind: "parse" }
+    })
+    expect(parseErr._tag).toBe("ZmuxProtocolError")
+
+    const conflictErr = mapRpcError({
+      code: -32000,
+      message: "DuplicateSessionName",
+      method: "session.create",
+      data: { kind: "conflict" }
+    })
+    expect(conflictErr._tag).toBe("ZmuxRpcError")
+    if (conflictErr is ZmuxRpcError) {
+      expect(conflictErr.code).toBe(-32000)
+      expect(conflictErr.kind).toBe("conflict")
+      expect(conflictErr.method).toBe("session.create")
+    }
+  }
+
+  it.effect("supports exhaustive VibeLang match over ZmuxError") {
+    function classify(err: ZmuxError): string {
+      return match (err) {
+        when ZmuxConnectionError: "conn"
+        when ZmuxRpcError: "rpc"
+        when ZmuxNotFoundError: "not_found"
+        when ZmuxPermissionError: "perm"
+        when ZmuxTimeoutError: "timeout"
+        when ZmuxProtocolError: "proto"
+      }
+    }
+
+    expect(classify(new ZmuxPermissionError({ message: "ro" }))).toBe("perm")
+    expect(classify(new ZmuxNotFoundError({ message: "missing" }))).toBe("not_found")
+    expect(classify(new ZmuxProtocolError({ message: "bad" }))).toBe("proto")
+  }
+})

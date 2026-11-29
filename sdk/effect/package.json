@@ -1,0 +1,81 @@
+{
+  "name": "@smithers/zmux-effect",
+  "version": "0.1.0",
+  "description": "Idiomatic Effect v4 and VibeLang client, transport, and schema SDK for zmux",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js"
+    },
+    "./Errors": {
+      "types": "./dist/esm/Errors.d.ts",
+      "import": "./dist/esm/Errors.js"
+    },
+    "./Schemas": {
+      "types": "./dist/esm/Schemas.d.ts",
+      "import": "./dist/esm/Schemas.js"
+    },
+    "./Transport": {
+      "types": "./dist/esm/Transport.d.ts",
+      "import": "./dist/esm/Transport.js"
+    },
+    "./Client": {
+      "types": "./dist/esm/Client.d.ts",
+      "import": "./dist/esm/Client.js"
+    }
+  },
+  "files": [
+    "src/**/*.ts",
+    "src/**/*.vibe",
+    "dist/**/*.js",
+    "dist/**/*.js.map",
+    "dist/**/*.d.ts",
+    "dist/**/*.d.ts.map",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && vibelang -p tsconfig.json",
+    "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@smithers/zmux": "file:../ts",
+    "vibelang-runtime": "0.0.3"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.0.5",
+    "@types/node": "26.4.1",
+    "effect": "4.0.5",
+    "typescript": "5.9.3",
+    "vibelang": "0.0.3",
+    "vibelang-vite": "0.0.3",
+    "vitest": "5.0.0"
+  },
+  "keywords": [
+    "zmux",
+    "effect",
+    "vibelang",
+    "terminal",
+    "pty",
+    "multiplexer",
+    "json-rpc",
+    "websocket"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/smithersai/zmux",
+    "directory": "sdk/effect"
+  }
+}

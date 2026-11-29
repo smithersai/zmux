@@ -1,0 +1,275 @@
+/**
+ * Effect v4 transport service and built-in layers for zmux:
+ * - `ZmuxTransport.unix(socketPath?, options?)` — UNIX-domain socket NDJSON transport (Node/Bun)
+ * - `ZmuxTransport.webSocket(url, options?)` — WebSocket JSON-RPC transport (Browser, Cloudflare Workers, Node, Bun)
+ * - `ZmuxTransport.memory(handlers)` — deterministic in-memory transport for tests
+ */
+
+import {
+  ZmuxConnectionError,
+  ZmuxNotFoundError,
+  ZmuxRpcError,
+  ZmuxTimeoutError,
+  type ZmuxTransportError
+} from "./Errors.vibe"
+import type { ZmuxNotification } from "./Schemas.vibe"
+import {
+  RpcWireSession,
+  coerceConnectError,
+  coerceTransportError,
+  connectUnixSession,
+  connectWebSocketSession,
+  invokeMemoryHandler,
+  publishNotification,
+  type DriverRequestOptions,
+  type MemoryHandler,
+  type MemoryHandlerContext,
+  type MemoryHandlers,
+  type UnixDriverOptions,
+  type WebSocketDriverOptions,
+  type WebSocketLike
+} from "./internal/driver.ts"
+
+export type ZmuxRequestOptions = DriverRequestOptions
+export type UnixTransportOptions = UnixDriverOptions
+export type WebSocketTransportOptions = WebSocketDriverOptions
+export type { MemoryHandler, MemoryHandlerContext, MemoryHandlers, WebSocketLike }
+
+export interface ZmuxTransportService {
+  request(
+    method: string,
+    params?: Readonly<Record<string, unknown>>,
+    options?: ZmuxRequestOptions
+  ): unknown!ZmuxTransportError
+  notifications: Stream.Stream<ZmuxNotification>
+  subscribeNotifications?: () => PubSub.Subscription<ZmuxNotification>!!Scope.Scope
+}
+
+export interface RecordedMemoryRequest {
+  method: string
+  params?: Readonly<Record<string, unknown>>
+}
+
+export interface MemoryTransportHandle {
+  transport: ZmuxTransportService
+  layer: Layer.Layer<ZmuxTransport>
+  emit(notification: ZmuxNotification): boolean!!
+  requests: ReadonlyArray<RecordedMemoryRequest>!!
+  clearRequests(): void!!
+}
+
+function wrapWireSession(
+  session: RpcWireSession,
+  pubsub: PubSub.PubSub<ZmuxNotification>
+): ZmuxTransportService {
+  return {
+    request(method, params, options) {
+      return try(
+        async (s, m, p, o) => s.request(m, p, o),
+        (err) => coerceTransportError(err, session.endpoint),
+        session,
+        method,
+        params,
+        options
+      )
+    },
+    notifications: Stream.fromPubSub(pubsub),
+    subscribeNotifications() {
+      return PubSub.subscribe(pubsub)
+    }
+  }
+}
+
+function makeUnixTransport(
+  socketPath?: string,
+  options?: UnixTransportOptions
+): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
+  const pubsub = PubSub.unbounded<ZmuxNotification>()
+  const session = Effect.acquireRelease(
+    () =>
+      try(
+        async (sp, opts, ps) =>
+          connectUnixSession(sp, opts, (n) => {
+            publishNotification(ps, n)
+          }),
+        (err) => coerceConnectError(err, socketPath),
+        socketPath,
+        options,
+        pubsub
+      ),
+    (s) => {
+      sync((sess) => {
+        sess.close()
+      }, s)
+      PubSub.shutdown(pubsub)
+    }
+  )
+  return wrapWireSession(session, pubsub)
+}
+
+function makeWebSocketTransport(
+  url: string,
+  options?: WebSocketTransportOptions
+): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
+  const pubsub = PubSub.unbounded<ZmuxNotification>()
+  const session = Effect.acquireRelease(
+    () =>
+      try(
+        async (u, opts, ps) =>
+          connectWebSocketSession(u, opts, (n) => {
+            publishNotification(ps, n)
+          }),
+        (err) => coerceConnectError(err, url),
+        url,
+        options,
+        pubsub
+      ),
+    (s) => {
+      sync((sess) => {
+        sess.close()
+      }, s)
+      PubSub.shutdown(pubsub)
+    }
+  )
+  return wrapWireSession(session, pubsub)
+}
+
+function makeMemoryHandle(
+  handlers: MemoryHandlers
+): MemoryTransportHandle!!Scope.Scope {
+  const pubsub = Effect.acquireRelease(
+    () => PubSub.unbounded<ZmuxNotification>(),
+    (ps) => PubSub.shutdown(ps)
+  )
+  const recorded = Ref.make<ReadonlyArray<RecordedMemoryRequest>>([])
+
+  const emitSync = (notification: ZmuxNotification): void => {
+    publishNotification(pubsub, notification)
+  }
+
+  const transport: ZmuxTransportService = {
+    request(method, params, options) {
+      Ref.update(recorded, (list) => [
+        ...list,
+        {
+          method,
+          ...(params !== undefined ? { params } : {})
+        }
+      ])
+      const raw = try(
+        (h, m, p, emitFn) => invokeMemoryHandler(h, m, p, emitFn),
+        (err) => {
+          const mapped = coerceTransportError(err)
+          if (mapped instanceof ZmuxRpcError && mapped.method === undefined) {
+            return new ZmuxRpcError({
+              code: mapped.code,
+              message: mapped.message,
+              method,
+              ...(mapped.kind !== undefined ? { kind: mapped.kind } : {}),
+              ...(mapped.data !== undefined ? { data: mapped.data } : {})
+            })
+          }
+          if (mapped instanceof ZmuxNotFoundError && mapped.method === undefined) {
+            return new ZmuxNotFoundError({
+              message: mapped.message,
+              method,
+              ...(options?.target !== undefined ? { target: options.target } : {}),
+              ...(mapped.code !== undefined ? { code: mapped.code } : {})
+            })
+          }
+          return mapped
+        },
+        handlers,
+        method,
+        params,
+        emitSync
+      )
+      if (Effect.isEffect(raw)) {
+        const eff = raw as unknown as unknown!ZmuxTransportError
+        return eff() catch (err) => {
+          if (err instanceof ZmuxRpcError && err.method === undefined) {
+            throw new ZmuxRpcError({
+              code: err.code,
+              message: err.message,
+              method,
+              ...(err.kind !== undefined ? { kind: err.kind } : {}),
+              ...(err.data !== undefined ? { data: err.data } : {})
+            })
+          }
+          if (err instanceof ZmuxNotFoundError && err.method === undefined) {
+            throw new ZmuxNotFoundError({
+              message: err.message,
+              method,
+              ...(options?.target !== undefined ? { target: options.target } : {}),
+              ...(err.code !== undefined ? { code: err.code } : {})
+            })
+          }
+          throw err
+        }
+      }
+      return raw
+    },
+    notifications: Stream.fromPubSub(pubsub),
+    subscribeNotifications() {
+      return PubSub.subscribe(pubsub)
+    }
+  }
+
+  return {
+    transport,
+    layer: Layer.succeed(ZmuxTransport, transport),
+    emit(notification) {
+      return PubSub.publish(pubsub, notification)
+    },
+    requests: Ref.get(recorded),
+    clearRequests() {
+      Ref.set(recorded, [])
+    }
+  }
+}
+
+export service ZmuxTransport: ZmuxTransportService {
+  /**
+   * Connect to a local `zmuxd` daemon over a UNIX-domain socket using NDJSON JSON-RPC 2.0.
+   * Resolves the socket path via `@smithers/zmux` or standard zmux precedence (`ZMUX_SOCKET`, etc.).
+   */
+  static unix(
+    socketPath?: string,
+    options?: UnixTransportOptions
+  ): Layer.Layer<ZmuxTransport, ZmuxConnectionError | ZmuxTimeoutError> {
+    return Layer.effect(ZmuxTransport) {
+      return makeUnixTransport(socketPath, options)
+    }
+  }
+
+  /**
+   * Connect to a `zmux-ws` or Cloudflare Worker WebSocket bridge.
+   * Works in browsers, Cloudflare Workers, Node 22+, and Bun.
+   */
+  static webSocket(
+    url: string,
+    options?: WebSocketTransportOptions
+  ): Layer.Layer<ZmuxTransport, ZmuxConnectionError | ZmuxTimeoutError> {
+    return Layer.effect(ZmuxTransport) {
+      return makeWebSocketTransport(url, options)
+    }
+  }
+
+  /**
+   * Deterministic in-memory transport layer for unit tests.
+   */
+  static memory(handlers: MemoryHandlers): Layer.Layer<ZmuxTransport> {
+    return Layer.effect(ZmuxTransport) {
+      const handle = makeMemoryHandle(handlers)
+      return handle.transport
+    }
+  }
+
+  /**
+   * Create a scoped in-memory transport handle with live notification emission
+   * (`emit`) and recorded request inspection (`requests`).
+   */
+  static makeMemory(handlers: MemoryHandlers): MemoryTransportHandle!!Scope.Scope {
+    return makeMemoryHandle(handlers)
+  }
+}

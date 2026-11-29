@@ -1,0 +1,127 @@
+import { describe, expect, it } from "@effect/vitest"
+import {
+  FrameLimitError,
+  NdjsonParser,
+  OutputReconciler,
+  buildWebSocketConnectTarget,
+  decodeBase64,
+  decodeUtf8,
+  encodeBase64,
+  encodeUtf8,
+  parseJsonRpcLine
+} from "../src/internal/wire.ts"
+
+describe("wire framing & codecs", () => {
+  it.effect("parses split NDJSON chunks, CRLF, and enforces maxFrameBytes") {
+    sync(() => {
+      const parser = new NdjsonParser(64)
+      expect(parser.push("{\"jsonrpc\":\"2.0\"")).toEqual([])
+      expect(parser.push(",\"id\":1,\"result\":1}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":2}\n")).toEqual([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":2}"
+      ])
+
+      expect(() => parser.push("a".repeat(65))).toThrow(FrameLimitError)
+      expect(() => parser.push(`${"b".repeat(65)}\n`)).toThrow(FrameLimitError)
+    })
+  }
+
+  it.effect("round-trips base64 across padding lengths and UTF-8 bytes") {
+    sync(() => {
+      const samples = ["", "a", "ab", "abc", "hello world\n", "🚀 zmux effect"]
+      for (const s of samples) {
+        const bytes = encodeUtf8(s)
+        const encoded = encodeBase64(bytes)
+        const decoded = decodeBase64(encoded)
+        expect(decodeUtf8(decoded)).toBe(s)
+      }
+    })
+  }
+
+  it.effect("classifies JSON-RPC responses, notifications, and invalid lines") {
+    sync(() => {
+      const ok = parseJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}")
+      expect(ok.kind).toBe("response")
+      if (ok.kind === "response") {
+        expect(ok.id).toBe(7)
+        expect(ok.result).toEqual({ ok: true })
+      }
+
+      const err = parseJsonRpcLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32000,\"message\":\"PaneNotFound\",\"data\":{\"kind\":\"not_found\"}}}"
+      )
+      expect(err.kind).toBe("response")
+      if (err.kind === "response") {
+        expect(err.error?.code).toBe(-32000)
+      }
+
+      const notif = parseJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"pane_bell\",\"params\":{\"pane_id\":\"p1\"}}")
+      expect(notif.kind).toBe("notification")
+
+      expect(parseJsonRpcLine("{bad").kind).toBe("invalid")
+      expect(parseJsonRpcLine("[]").kind).toBe("invalid")
+      expect(parseJsonRpcLine("{\"id\":\"str\",\"result\":1}").kind).toBe("invalid")
+      expect(parseJsonRpcLine("{}").kind).toBe("invalid")
+    })
+  }
+
+  it.effect("reconciles dropped output and pane respawn generations without duplicates") {
+    sync(() => {
+      const rec = new OutputReconciler("pane-1", 1, 10)
+      // Stale generation ignored
+      expect(
+        rec.applyOutput({
+          pane_id: "pane-1",
+          data_base64: encodeBase64(encodeUtf8("old")),
+          offset: 10,
+          generation: 0
+        }).byteLength
+      ).toBe(0)
+
+      // Dropped advances offset to 20
+      rec.applyDropped({ pane_id: "pane-1", resume_offset: 20, generation: 1 })
+      expect(rec.nextOffset).toBe(20)
+      expect(
+        rec.applyOutput({
+          pane_id: "pane-1",
+          data_base64: encodeBase64(encodeUtf8("0123456789")),
+          offset: 15,
+          generation: 1
+        })
+      ).toEqual(encodeUtf8("56789"))
+
+      // Respawn advances generation and resets offset
+      rec.applyRespawned({ pane_id: "pane-1", generation: 2 })
+      expect(rec.generation).toBe(2)
+      expect(rec.nextOffset).toBeNull()
+      expect(
+        decodeUtf8(
+          rec.applyOutput({
+            pane_id: "pane-1",
+            data_base64: encodeBase64(encodeUtf8("fresh")),
+            offset: 0,
+            generation: 2
+          })
+        )
+      ).toBe("fresh")
+    })
+  }
+
+  it.effect("builds WebSocket auth targets for subprotocol and query modes") {
+    sync(() => {
+      const sub = buildWebSocketConnectTarget("ws://127.0.0.1:7681/ws", {
+        token: "abc",
+        protocols: ["custom"]
+      })
+      expect(sub.url).toBe("ws://127.0.0.1:7681/ws")
+      expect(sub.protocols).toEqual(["custom", "zmux-v1", "zmux-token.abc"])
+
+      const query = buildWebSocketConnectTarget("wss://host/ws", {
+        token: "xyz",
+        authMode: "query"
+      })
+      expect(query.url).toBe("wss://host/ws?token=xyz")
+      expect(query.protocols).toEqual([])
+    })
+  }
+})

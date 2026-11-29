@@ -1,0 +1,265 @@
+import { describe, expect, it } from "@effect/vitest"
+import {
+  ZmuxClient,
+  ZmuxConnectionError,
+  ZmuxProtocolError,
+  ZmuxTimeoutError,
+  ZmuxTransport
+} from "../src/index.ts"
+import { encodeBase64, encodeUtf8 } from "../src/internal/wire.ts"
+import {
+  createAutoRespondingWebSocketFactory,
+  createLoopbackWebSocketFactory
+} from "./ws-test-helpers.ts"
+
+describe("ZmuxTransport.webSocket", () => {
+  it.live("passes zmux-ws auth subprotocols and correlates out-of-order RPC responses + binary/multi-line notifications") {
+    const { factory, sockets } = sync(() =>
+      createAutoRespondingWebSocketFactory((msg, sock) => {
+        if (msg.method === "daemon.ping") {
+          // Respond with binary Uint8Array containing a notification + RPC response across two lines
+          const notif = JSON.stringify({
+            jsonrpc: "2.0",
+            method: "pane_activity",
+            params: { pane_id: "pane-1", last_activity_ms: 12345, generation: 1 }
+          })
+          const resp = JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              version: "0.5.0",
+              pid: 100,
+              socketPath: "/tmp/s.sock",
+              sessions: 0,
+              panes: 0,
+              livePanes: 0,
+              connections: 1,
+              droppedEvents: 0,
+              rejectedConnections: 0
+            }
+          })
+          sock.emitMessage(encodeUtf8(`${notif}\n${resp}`))
+        } else if (msg.method === "session.list") {
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: []
+            })
+          )
+        }
+      })
+    )
+
+    const layer = ZmuxClient.webSocket("ws://127.0.0.1:7681/ws", {
+      token: "secret-token-123",
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const client = ZmuxClient()
+      const eventFiber = fork Stream.runHead(client.events)
+      // Give the subscriber fiber a chance to subscribe before triggering the notification
+      yieldNow()
+
+      const [ping, list] = await.all [ZmuxClient.ping(), ZmuxClient.listSessions()]
+      expect(ping.version).toBe("0.5.0")
+      expect(list).toEqual([])
+
+      const firstEvent = join eventFiber
+      expect(Option.isSome(firstEvent)).toBe(true)
+      if (firstEvent is Option.Some(let ev)) {
+        expect(ev.method).toBe("pane_activity")
+      }
+    }
+
+    expect(sockets.length).toBe(1)
+    expect(sockets[0]?.url).toBe("ws://127.0.0.1:7681/ws")
+    expect(sockets[0]?.protocols).toEqual(["zmux-v1", "zmux-token.secret-token-123"])
+    expect(sockets[0]?.closedWith?.code).toBe(1000)
+  }
+
+  it.live("supports query-param token auth mode") {
+    const { factory, sockets } = sync(() =>
+      createAutoRespondingWebSocketFactory((msg, sock) => {
+        sock.emitMessage(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { ok: true }
+          })
+        )
+      })
+    )
+
+    const layer = ZmuxTransport.webSocket("wss://example.com/ws", {
+      token: "tok-query",
+      authMode: "query",
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const res = ZmuxTransport.request("daemon.shutdown", {})
+      expect(res).toEqual({ ok: true })
+    }
+
+    expect(sockets[0]?.url).toBe("wss://example.com/ws?token=tok-query")
+    expect(sockets[0]?.protocols).toBeUndefined()
+  }
+
+  it.live("fails with ZmuxProtocolError on oversized WebSocket frame") {
+    const { factory } = sync(() =>
+      createAutoRespondingWebSocketFactory((_msg, sock) => {
+        sock.emitMessage("x".repeat(512))
+      })
+    )
+
+    const layer = ZmuxTransport.webSocket("ws://127.0.0.1:7681/ws", {
+      maxFrameBytes: 64,
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const res = exit(ZmuxTransport.request("daemon.ping", {}))
+      expect(Exit.isFailure(res)).toBe(true)
+      if (res is Exit.Failure(let cause)) {
+        const err = Cause.squash(cause)
+        expect(err instanceof ZmuxProtocolError).toBe(true)
+      }
+    }
+  }
+
+  it.live("fails with ZmuxProtocolError on invalid JSON frame") {
+    const { factory } = sync(() =>
+      createAutoRespondingWebSocketFactory((_msg, sock) => {
+        sock.emitMessage("{not-valid-json")
+      })
+    )
+
+    const layer = ZmuxTransport.webSocket("ws://127.0.0.1:7681/ws", {
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const res = exit(ZmuxTransport.request("daemon.ping", {}))
+      expect(Exit.isFailure(res)).toBe(true)
+      if (res is Exit.Failure(let cause)) {
+        expect(Cause.squash(cause) instanceof ZmuxProtocolError).toBe(true)
+      }
+    }
+  }
+
+  it.live("fails with ZmuxTimeoutError when RPC response does not arrive in time") {
+    const { factory } = sync(() =>
+      createAutoRespondingWebSocketFactory((_msg, _sock) => {
+        // Deliberately never respond
+      })
+    )
+
+    const layer = ZmuxTransport.webSocket("ws://127.0.0.1:7681/ws", {
+      defaultRequestTimeoutMs: 40,
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const res = exit(ZmuxTransport.request("daemon.ping", {}))
+      expect(Exit.isFailure(res)).toBe(true)
+      if (res is Exit.Failure(let cause)) {
+        const err = Cause.squash(cause)
+        expect(err instanceof ZmuxTimeoutError).toBe(true)
+        if (err is ZmuxTimeoutError) {
+          expect(err.timeoutMs).toBe(40)
+          expect(err.operation).toBe("daemon.ping")
+        }
+      }
+    }
+  }
+
+  it.live("fails with ZmuxConnectionError when WebSocket closes before opening") {
+    const factory = sync(() =>
+      createLoopbackWebSocketFactory((sock) => {
+        sock.emitClose(1008, "Unauthorized")
+      })
+    )
+
+    const layer = ZmuxTransport.webSocket("ws://127.0.0.1:7681/ws", {
+      webSocketFactory: factory
+    })
+
+    const res = exit(() => {
+      provide layer {
+        return ZmuxTransport.request("daemon.ping", {})
+      }
+    })
+    expect(Exit.isFailure(res)).toBe(true)
+    if (res is Exit.Failure(let cause)) {
+      const err = Cause.squash(cause)
+      expect(err instanceof ZmuxConnectionError).toBe(true)
+    }
+  }
+
+  it.live("streams live pane_output over WebSocket through ZmuxClient.attach") {
+    const { factory } = sync(() =>
+      createAutoRespondingWebSocketFactory((msg, sock) => {
+        if (msg.method === "client.attach") {
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                clientId: "ws-c1",
+                sessionId: "sess-1",
+                windowId: "win-1",
+                paneId: "pane-1",
+                rows: 24,
+                cols: 80,
+                created: false,
+                exited: false,
+                exitCode: null,
+                signal: null,
+                generation: 1,
+                replayBase64: encodeBase64(encodeUtf8("init:")),
+                replayStartOffset: 0,
+                replayEndOffset: 5
+              }
+            })
+          )
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "pane_output",
+              params: {
+                pane_id: "pane-1",
+                data_base64: encodeBase64(encodeUtf8("live")),
+                offset: 5,
+                generation: 1
+              }
+            })
+          )
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "client_detached",
+              params: { client_id: "ws-c1", reason: "remote_detach" }
+            })
+          )
+        } else if (msg.method === "client.detach") {
+          sock.emitMessage(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }))
+        }
+      })
+    )
+
+    const layer = ZmuxClient.webSocket("ws://127.0.0.1:7681/ws", {
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      Effect.scoped {
+        const pane = ZmuxClient.attach("pane-1")
+        const chunks = Stream.runCollect(pane.output)
+        const text = sync((cs) => new TextDecoder().decode(Buffer.concat(cs)), chunks)
+        expect(text).toBe("init:live")
+      }
+    }
+  }
+})

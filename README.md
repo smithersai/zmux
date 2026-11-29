@@ -37,7 +37,7 @@ A headless, zero-dependency PTY session multiplexer and terminal intelligence da
 - **Unified `zmux` CLI:** auto-spawns `zmuxd` by default (`--no-spawn` to opt out) with `attach`, `new`, `ls`, `run`/`exec`, `send`, `screen`, `capture`/`tail`, `wait`, `signal`, `split`, `close`, `kill`, `rename`, `events`, `record`, `ssh`, `mcp`, `doctor`, `daemon`, and `shutdown`.
 - **Daemon & mux core:** `daemon.{ping,shutdown}`, `mux.snapshot`, `session.{create,info,list,terminate,resize,capture,screen,send,sendKey,rename}`, `window.{new,select,rename,close}`, `pane.{split,select,rename,respawn,close,resizeSplit,zoom,metadata,wait,exec,signal,record}`, `client.{attach,detach,switch,list,setMode}`, `events.subscribe`, `key.{bind,dispatch,list}`, and `command.exec`.
 - **VT & OSC state engine:** primary/alt screens, SGR 16/256/truecolor, UTF-8 wide cell widths, DEC modes, `replayMode: "vt"` ANSI restore snapshots, formatted `session.capture` (`raw`, `plain`, `ansi`, `cells`), and live push notifications (`pane_title_changed`, `pane_cwd_changed`, `pane_prompt_changed`, `pane_status_changed`).
-- **SDKs & Web bridge:** [`protocol/openrpc.json`](protocol/openrpc.json), [`sdk/ts/`](sdk/ts/) (`@smithers/zmux`, `@smithers/zmux/xterm`, `zmux-ws`), [`sdk/python/`](sdk/python/) (sync + `asyncio`), and [`include/zmux.h`](include/zmux.h) + `libzmux.a` C99 ABI.
+- **SDKs & Web bridge:** [`protocol/openrpc.json`](protocol/openrpc.json), [`sdk/ts/`](sdk/ts/) (`@smithers/zmux`, `@smithers/zmux/xterm`, `zmux-ws`), [`sdk/effect/`](sdk/effect/) (`@smithers/zmux-effect` for Effect v4 + VibeLang), [`sdk/python/`](sdk/python/) (sync + `asyncio`), and [`include/zmux.h`](include/zmux.h) + `libzmux.a` C99 ABI.
 - **Compatibility binaries:** `zmuxd`, `zmux-connect`, `smithers-session-daemon`, and `smithers-session-connect`.
 
 ## Install
@@ -175,6 +175,17 @@ const res = await client.execPane({ paneId: pane.paneId, command: "uname -a" })
 const screen = await client.screen({ paneId: pane.paneId })
 console.log(res.exitCode, screen.title, screen.cwd, screen.text)
 client.close()
+```
+
+```vibe
+// Effect v4 + VibeLang (@smithers/zmux-effect, sdk/effect)
+import { ZmuxClient } from "@smithers/zmux-effect"
+
+provide ZmuxClient.unix() {
+  const pane = ZmuxClient.createSession({ name: "agent", shell: "/bin/sh" })
+  const res = ZmuxClient.execPane(pane.paneId, "uname -a")
+  Console.log(res.exitCode, res.output)
+}
 ```
 
 ```python

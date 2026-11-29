@@ -1,0 +1,157 @@
+/**
+ * Typed Effect error hierarchy for zmux transports and RPC operations.
+ */
+
+export error ZmuxConnectionError {
+  message: string
+  endpoint?: string
+  code?: string
+  cause?: unknown
+}
+
+export error ZmuxRpcError {
+  code: number
+  message: string
+  method?: string
+  kind?: string
+  data?: unknown
+}
+
+export error ZmuxNotFoundError {
+  message: string
+  method?: string
+  target?: string
+  code?: number
+}
+
+export error ZmuxPermissionError {
+  message: string
+  method?: string
+  clientId?: string
+  target?: string
+}
+
+export error ZmuxTimeoutError {
+  message: string
+  timeoutMs: number
+  operation?: string
+}
+
+export error ZmuxProtocolError {
+  message: string
+  method?: string
+  detail?: string
+  cause?: unknown
+}
+
+export type ZmuxTransportError =
+  | ZmuxConnectionError
+  | ZmuxRpcError
+  | ZmuxNotFoundError
+  | ZmuxPermissionError
+  | ZmuxTimeoutError
+  | ZmuxProtocolError
+
+export type ZmuxError = ZmuxTransportError
+
+function extractErrorKind(data: unknown): string | undefined {
+  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
+    const raw = (data as Record<string, unknown>).kind
+    if (typeof raw === "string" && raw.length > 0) {
+      return raw
+    }
+  }
+  return undefined
+}
+
+function extractTimeoutMs(data: unknown): number {
+  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
+    const raw = (data as Record<string, unknown>).timeoutMs
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return raw
+    }
+  }
+  return 0
+}
+
+/**
+ * Map a JSON-RPC 2.0 error payload from `zmuxd` into the narrowest typed
+ * `ZmuxError` variant (`ZmuxNotFoundError`, `ZmuxPermissionError`,
+ * `ZmuxTimeoutError`, `ZmuxProtocolError`, or `ZmuxRpcError`).
+ */
+export function mapRpcError(input: {
+  code: number
+  message: string
+  method?: string
+  data?: unknown
+  target?: string
+  clientId?: string
+}): ZmuxError {
+  const kind = extractErrorKind(input.data)
+  const lower = input.message.toLowerCase()
+
+  if (
+    kind === "not_found" ||
+    lower.includes("not found") ||
+    lower.includes("notfound")
+  ) {
+    return new ZmuxNotFoundError({
+      message: input.message,
+      code: input.code,
+      ...(input.method !== undefined ? { method: input.method } : {}),
+      ...(input.target !== undefined ? { target: input.target } : {})
+    })
+  }
+
+  if (
+    kind === "permission_denied" ||
+    kind === "forbidden" ||
+    kind === "read_only" ||
+    input.code === -32001 ||
+    lower.includes("read-only") ||
+    lower.includes("readonly") ||
+    lower.includes("read only") ||
+    lower.includes("permission") ||
+    lower.includes("forbidden")
+  ) {
+    return new ZmuxPermissionError({
+      message: input.message,
+      ...(input.method !== undefined ? { method: input.method } : {}),
+      ...(input.clientId !== undefined ? { clientId: input.clientId } : {}),
+      ...(input.target !== undefined ? { target: input.target } : {})
+    })
+  }
+
+  if (
+    kind === "timeout" ||
+    lower.includes("timed out") ||
+    lower.includes("timeout")
+  ) {
+    return new ZmuxTimeoutError({
+      message: input.message,
+      timeoutMs: extractTimeoutMs(input.data),
+      ...(input.method !== undefined ? { operation: input.method } : {})
+    })
+  }
+
+  if (
+    input.code === -32700 ||
+    input.code === -32600 ||
+    kind === "parse" ||
+    kind === "invalid_request"
+  ) {
+    return new ZmuxProtocolError({
+      message: input.message,
+      ...(input.method !== undefined ? { method: input.method } : {}),
+      detail: kind ?? `rpc_${input.code}`
+    })
+  }
+
+  return new ZmuxRpcError({
+    code: input.code,
+    message: input.message,
+    ...(input.method !== undefined ? { method: input.method } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(input.data !== undefined ? { data: input.data } : {})
+  })
+}

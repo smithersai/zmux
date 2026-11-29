@@ -1,0 +1,565 @@
+/**
+ * Effect Schema definitions and domain types for the zmux JSON-RPC 2.0 protocol.
+ */
+
+export schema SessionState = "creating" | "running" | "terminated"
+export schema Axis = "horizontal" | "vertical"
+export schema AxisInput = "horizontal" | "vertical" | "h" | "v" | "-h" | "-v"
+export schema ResizePolicy = "latest" | "smallest" | "largest" | "none" | "ignore"
+export schema ReplayMode = "raw" | "vt" | "ansi_restore" | "none"
+export schema CaptureFormat = "raw" | "plain" | "ansi" | "cells"
+export schema PromptState = "unknown" | "prompt" | "input" | "running"
+export schema AgentStatus = "unknown" | "idle" | "working" | "waiting_for_input" | "done"
+export schema MouseMode = "none" | "x10" | "button" | "any"
+export schema DetachReason = "pane_removed" | "session_removed" | "remote_detach"
+export schema WaitReason = "pattern" | "exit" | "idle" | "prompt" | "status" | "timeout"
+
+export const StringMap = Schema.Record(Schema.String, Schema.String)
+export type StringMap = Readonly<Record<string, string>>
+
+export schema OkResult {
+  ok: true
+}
+
+export schema PingResult {
+  version: string
+  pid: number
+  socketPath: string
+  sessions: number
+  panes: number
+  livePanes: number
+  connections: number
+  droppedEvents: number
+  rejectedConnections: number
+}
+
+export schema SessionInfo {
+  id: string
+  title: string
+  pid: number
+  state: SessionState
+  cwd: string | null
+  shell: string | null
+  scrollbackBytes: number
+  exitStatus: number | null
+  exitCode: number | null
+  signal: number | null
+  generation: number
+}
+
+export schema SessionCreateResult {
+  id: string
+  title: string
+  pid: number
+  state: SessionState
+  cwd: string | null
+  shell: string | null
+  scrollbackBytes: number
+  exitStatus: number | null
+  exitCode: number | null
+  signal: number | null
+  generation: number
+  sessionId: string
+  windowId: string
+  paneId: string
+}
+
+export schema SessionListItem {
+  id: string
+  title: string
+  pid: number
+  state: SessionState
+  cwd: string | null
+  shell: string | null
+  scrollbackBytes: number
+  exitStatus: number | null
+  exitCode: number | null
+  signal: number | null
+  generation: number
+  sessionId: string
+  sessionName: string
+  windowId: string
+  paneId: string
+  paneTitle: string
+}
+
+export schema PaneHandle {
+  sessionId: string
+  windowId: string
+  paneId: string
+  generation: number
+}
+
+export schema AlertState {
+  activity: boolean
+  bell: boolean
+  exited: boolean
+  lastActivityMs: number
+  lastBellMs: number
+}
+
+export schema LayoutLeaf {
+  kind: "leaf"
+  paneId: string
+}
+
+export interface LayoutSplit {
+  kind: "split"
+  id: string
+  axis: Axis
+  ratio?: number
+  first: LayoutNode
+  second: LayoutNode
+}
+
+export type LayoutNode = LayoutLeaf | LayoutSplit
+
+export const LayoutNodeSchema: Schema.Codec<LayoutNode> = Schema.suspend(() =>
+  Schema.Union([
+    LayoutLeaf,
+    Schema.Struct({
+      kind: Schema.Literal("split"),
+      id: Schema.String,
+      axis: Axis,
+      ratio: Schema.optionalKey(Schema.Number),
+      first: LayoutNodeSchema,
+      second: LayoutNodeSchema
+    })
+  ])
+)
+
+export schema PaneInfo {
+  id: string
+  windowId: string
+  sessionId: string
+  index: number
+  title: string
+  hasCustomTitle: boolean
+  state: SessionState
+  generation: number
+  pid: number
+  rows: number
+  cols: number
+  cwd: string | null
+  command: string
+  alerts: AlertState
+  metadata?: StringMap
+}
+
+export type SnapshotPane = PaneInfo
+
+export const WindowInfo = Schema.Struct({
+  id: Schema.String,
+  sessionId: Schema.String,
+  index: Schema.Number,
+  name: Schema.String,
+  activePaneId: Schema.String,
+  layout: LayoutNodeSchema,
+  panes: Schema.Array(PaneInfo),
+  zoomedPaneId: Schema.optionalKey(Schema.NullOr(Schema.String))
+})
+
+export type WindowInfo = typeof WindowInfo.Type
+export type SnapshotWindow = WindowInfo
+
+export schema SnapshotSession {
+  id: string
+  name: string
+  activeWindowId: string
+  windows: ReadonlyArray<WindowInfo>
+}
+
+export schema ClientMode {
+  readOnly?: boolean
+  resizePolicy?: ResizePolicy
+}
+
+export schema ClientInfo {
+  id: string
+  sessionId: string
+  windowId: string
+  paneId: string
+  rows: number
+  cols: number
+  active: boolean
+  readOnly?: boolean
+  resizePolicy?: ResizePolicy
+}
+
+export schema KeyBinding {
+  table: string
+  key: string
+  command: string
+  repeat: boolean
+}
+
+export schema MuxSnapshot {
+  sessions: ReadonlyArray<SnapshotSession>
+  clients: ReadonlyArray<ClientInfo>
+  keyBindings: ReadonlyArray<KeyBinding>
+}
+
+export schema TerminalColorIndexed {
+  kind: "indexed"
+  index: number
+}
+
+export schema TerminalColorRgb {
+  kind: "rgb"
+  r: number
+  g: number
+  b: number
+}
+
+export const TerminalColor = Schema.NullOr(
+  Schema.Union([TerminalColorIndexed, TerminalColorRgb])
+)
+
+export type TerminalColor = typeof TerminalColor.Type
+
+export const TerminalCell = Schema.Struct({
+  char: Schema.String,
+  width: Schema.Number,
+  fg: Schema.optionalKey(TerminalColor),
+  bg: Schema.optionalKey(TerminalColor),
+  bold: Schema.optionalKey(Schema.Boolean),
+  dim: Schema.optionalKey(Schema.Boolean),
+  italic: Schema.optionalKey(Schema.Boolean),
+  underline: Schema.optionalKey(Schema.Boolean),
+  blink: Schema.optionalKey(Schema.Boolean),
+  inverse: Schema.optionalKey(Schema.Boolean),
+  hidden: Schema.optionalKey(Schema.Boolean),
+  strikethrough: Schema.optionalKey(Schema.Boolean)
+})
+
+export type TerminalCell = typeof TerminalCell.Type
+
+export schema TerminalCursor {
+  row: number
+  col: number
+  visible: boolean
+}
+
+export schema TerminalModes {
+  decckm: boolean
+  origin: boolean
+  autowrap: boolean
+  cursorVisible: boolean
+  altScreen: boolean
+  mouseMode: MouseMode
+  mouseSgr: boolean
+  focusEvents: boolean
+  bracketedPaste: boolean
+  syncOutput: boolean
+  insertMode: boolean
+  linefeedMode: boolean
+  kittyKeyboardFlags?: number
+}
+
+export const CaptureResult = Schema.Struct({
+  sessionId: Schema.String,
+  text: Schema.String,
+  textBase64: Schema.String,
+  cells: Schema.optionalKey(Schema.Array(Schema.Array(TerminalCell)))
+})
+
+export type CaptureResult = typeof CaptureResult.Type
+
+export const ScreenResult = Schema.Struct({
+  rows: Schema.Number,
+  cols: Schema.Number,
+  cursor: TerminalCursor,
+  altScreen: Schema.Boolean,
+  title: Schema.String,
+  cwd: Schema.NullOr(Schema.String),
+  promptState: PromptState,
+  lastCommandExitCode: Schema.NullOr(Schema.Number),
+  commandSeq: Schema.Number,
+  agentStatus: AgentStatus,
+  modes: TerminalModes,
+  text: Schema.String,
+  lines: Schema.Array(Schema.String),
+  cells: Schema.optionalKey(Schema.Array(Schema.Array(TerminalCell))),
+  ansiRestore: Schema.optionalKey(Schema.String)
+})
+
+export type ScreenResult = typeof ScreenResult.Type
+
+export schema ExecResult {
+  paneId: string
+  exitCode: number | null
+  signal: number | null
+  output: string
+  outputBase64: string
+  timedOut: boolean
+  durationMs: number
+}
+
+export schema WaitCondition {
+  pattern?: string
+  regex?: boolean
+  exit?: boolean
+  idleMs?: number
+  promptState?: PromptState
+  agentStatus?: AgentStatus
+  timeoutMs?: number
+}
+
+export schema WaitResult {
+  matched: boolean
+  reason: WaitReason
+  matchText?: string | null
+  exitCode?: number | null
+  signal?: number | null
+  generation: number
+  offset: number
+  screenText?: string
+}
+
+export schema SignalResult {
+  ok: true
+  paneId: string
+  signal: string
+}
+
+export schema SessionCreateOptions {
+  title?: string
+  name?: string
+  id?: string
+  shell?: string
+  command?: string
+  cwd?: string
+  workingDirectory?: string
+  env?: StringMap
+  environment?: StringMap
+  clearEnv?: boolean
+  rows?: number
+  cols?: number
+  scrollbackBytes?: number
+  metadata?: StringMap
+}
+
+export schema WindowNewOptions {
+  sessionId?: string
+  id?: string
+  title?: string
+  name?: string
+  shell?: string
+  command?: string
+  cwd?: string
+  workingDirectory?: string
+  env?: StringMap
+  environment?: StringMap
+  clearEnv?: boolean
+  rows?: number
+  cols?: number
+  scrollbackBytes?: number
+  metadata?: StringMap
+}
+
+export schema PaneSplitOptions {
+  paneId?: string
+  targetPaneId?: string
+  target?: string
+  sessionId?: string
+  id?: string
+  axis?: AxisInput
+  horizontal?: boolean
+  title?: string
+  name?: string
+  shell?: string
+  command?: string
+  cwd?: string
+  workingDirectory?: string
+  env?: StringMap
+  environment?: StringMap
+  clearEnv?: boolean
+  rows?: number
+  cols?: number
+  scrollbackBytes?: number
+  metadata?: StringMap
+}
+
+export schema CaptureOptions {
+  lines?: number
+  format?: CaptureFormat
+}
+
+export schema ScreenOptions {
+  includeScrollback?: number
+  includeCells?: boolean
+  includeAnsiRestore?: boolean
+}
+
+export schema ExecOptions {
+  timeoutMs?: number
+  captureOutput?: boolean
+}
+
+export schema AttachOptions {
+  rows?: number
+  cols?: number
+  createIfMissing?: SessionCreateOptions
+  resumeFromOffset?: number
+  resumeGeneration?: number
+  readOnly?: boolean
+  resizePolicy?: ResizePolicy
+  replayMode?: ReplayMode
+}
+
+export schema AttachResult {
+  clientId: string
+  sessionId: string
+  windowId: string
+  paneId: string
+  rows: number
+  cols: number
+  created: boolean
+  exited: boolean
+  exitCode: number | null
+  signal: number | null
+  generation: number
+  replayBase64: string
+  replayStartOffset: number
+  replayEndOffset: number
+  replayMode?: ReplayMode
+  readOnly?: boolean
+  resumed?: boolean
+  truncated?: boolean
+}
+
+export schema SubscribeEventsResult {
+  ok: true
+  all: boolean
+  panes: ReadonlyArray<string>
+}
+
+export schema PaneMetadataResult {
+  paneId: string
+  metadata: StringMap
+}
+
+export schema PaneRecordResult {
+  paneId: string
+  recording: boolean
+  path: string | null
+  format: "asciicast-v2"
+  bytesWritten: number
+  startedAtMs: number | null
+}
+
+// ---------------------------------------------------------------------------
+// Server-to-client push notifications
+
+export schema PaneOutputEvent {
+  pane_id: string
+  data_base64: string
+  offset: number
+  generation: number
+}
+
+export schema PaneOutputDroppedEvent {
+  pane_id: string
+  dropped_bytes: number
+  resume_offset: number
+  generation: number
+}
+
+export schema PaneActivityEvent {
+  pane_id: string
+  last_activity_ms: number
+  generation: number
+}
+
+export schema PaneBellEvent {
+  pane_id: string
+  last_bell_ms: number
+  generation: number
+}
+
+export schema SessionExitedEvent {
+  session_id: string
+  pid: number
+  exit_code: number | null
+  signal: number | null
+  generation: number
+}
+
+export schema ForegroundChangedEvent {
+  session_id: string
+  pid: number
+  comm: string
+  argv: ReadonlyArray<string>
+  argv_truncated: boolean
+}
+
+export schema PaneRespawnedEvent {
+  pane_id: string
+  generation: number
+  pid: number
+}
+
+export schema ClientDetachedEvent {
+  client_id: string
+  reason: string
+}
+
+export schema ClientSwitchedEvent {
+  client_id: string
+  pane_id: string
+  generation: number
+  replayBase64?: string
+  replayStartOffset?: number
+  replayEndOffset?: number
+  replay_base64?: string
+  replay_start_offset?: number
+  replay_end_offset?: number
+}
+
+export schema PaneTitleChangedEvent {
+  pane_id: string
+  title: string
+  generation: number
+}
+
+export schema PaneCwdChangedEvent {
+  pane_id: string
+  cwd: string
+  generation: number
+}
+
+export schema PanePromptChangedEvent {
+  pane_id: string
+  prompt_state?: PromptState
+  state?: PromptState
+  last_exit_code?: number | null
+  exit_code?: number | null
+  command_seq: number
+  generation: number
+}
+
+export schema PaneStatusChangedEvent {
+  pane_id: string
+  status: AgentStatus
+  message?: string | null
+  text?: string | null
+  generation: number
+}
+
+export const ZmuxNotification = Schema.Union([
+  Schema.Struct({ method: Schema.Literal("pane_output"), params: PaneOutputEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_output_dropped"), params: PaneOutputDroppedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_activity"), params: PaneActivityEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_bell"), params: PaneBellEvent }),
+  Schema.Struct({ method: Schema.Literal("session_exited"), params: SessionExitedEvent }),
+  Schema.Struct({ method: Schema.Literal("foreground_changed"), params: ForegroundChangedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_respawned"), params: PaneRespawnedEvent }),
+  Schema.Struct({ method: Schema.Literal("client_detached"), params: ClientDetachedEvent }),
+  Schema.Struct({ method: Schema.Literal("client_switched"), params: ClientSwitchedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_title_changed"), params: PaneTitleChangedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_cwd_changed"), params: PaneCwdChangedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_prompt_changed"), params: PanePromptChangedEvent }),
+  Schema.Struct({ method: Schema.Literal("pane_status_changed"), params: PaneStatusChangedEvent })
+])
+
+export type ZmuxNotification = typeof ZmuxNotification.Type

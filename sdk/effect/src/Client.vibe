@@ -1,0 +1,617 @@
+/**
+ * Idiomatic Effect v4 + VibeLang `ZmuxClient` service and scoped `AttachedPane` resource.
+ */
+
+import {
+  ZmuxConnectionError,
+  ZmuxPermissionError,
+  ZmuxProtocolError,
+  ZmuxTimeoutError,
+  type ZmuxError
+} from "./Errors.vibe"
+import {
+  AttachResult,
+  CaptureResult,
+  ClientInfo,
+  ExecResult,
+  MuxSnapshot,
+  OkResult,
+  PaneHandle,
+  PaneMetadataResult,
+  PaneRecordResult,
+  PingResult,
+  ScreenResult,
+  SessionCreateResult,
+  SessionInfo,
+  SessionListItem,
+  SignalResult,
+  SubscribeEventsResult,
+  WaitResult,
+  type AttachOptions,
+  type CaptureOptions,
+  type ClientMode,
+  type ExecOptions,
+  type PaneSplitOptions,
+  type ScreenOptions,
+  type SessionCreateOptions,
+  type WaitCondition,
+  type WindowNewOptions,
+  type ZmuxNotification
+} from "./Schemas.vibe"
+import {
+  ZmuxTransport,
+  type MemoryHandlers,
+  type UnixTransportOptions,
+  type WebSocketTransportOptions,
+  type ZmuxRequestOptions,
+  type ZmuxTransportService
+} from "./Transport.vibe"
+import { OutputReconciler, decodeBase64, encodeBase64 } from "./internal/wire.ts"
+
+export interface SendInput {
+  text?: string
+  enter?: boolean
+  dataBase64?: string
+}
+
+export interface CloseOptions {
+  force?: boolean
+}
+
+export interface SignalOptions {
+  group?: boolean
+}
+
+export interface AttachedPane {
+  clientId: string
+  sessionId: string
+  windowId: string
+  paneId: string
+  rows: number
+  cols: number
+  created: boolean
+  exited: boolean
+  exitCode: number | null
+  signal: number | null
+  generation: number
+  replayBytes: Uint8Array
+  replayStartOffset: number
+  replayEndOffset: number
+  resumed?: boolean
+  isReadOnly: boolean!!
+  output: Stream.Stream<Uint8Array>
+  events: Stream.Stream<ZmuxNotification>
+  write(data: string | Uint8Array | SendInput): OkResult!ZmuxError
+  sendKey(key: string): OkResult!ZmuxError
+  resize(cols: number, rows: number): OkResult!ZmuxError
+  setReadOnly(readOnly: boolean): ClientInfo!ZmuxError
+  setMode(mode: ClientMode): ClientInfo!ZmuxError
+}
+
+export interface ZmuxClientService {
+  // Daemon
+  ping(): PingResult!ZmuxError
+  snapshot(): MuxSnapshot!ZmuxError
+  shutdown(): OkResult!ZmuxError
+
+  // Sessions
+  listSessions(): ReadonlyArray<SessionListItem>!ZmuxError
+  createSession(opts?: SessionCreateOptions): SessionCreateResult!ZmuxError
+  sessionInfo(target: string): SessionInfo!ZmuxError
+  terminateSession(target: string): OkResult!ZmuxError
+  renameSession(target: string, name: string): MuxSnapshot!ZmuxError
+  resize(target: string, cols: number, rows: number): OkResult!ZmuxError
+  capture(target: string, opts?: CaptureOptions): CaptureResult!ZmuxError
+  screen(target: string, opts?: ScreenOptions): ScreenResult!ZmuxError
+  send(target: string, data: string | Uint8Array | SendInput): OkResult!ZmuxError
+  sendKey(target: string, key: string): OkResult!ZmuxError
+
+  // Windows
+  newWindow(opts: WindowNewOptions): PaneHandle!ZmuxError
+  selectWindow(target: string): MuxSnapshot!ZmuxError
+  renameWindow(target: string, name: string): MuxSnapshot!ZmuxError
+  closeWindow(target: string, opts?: CloseOptions): MuxSnapshot!ZmuxError
+
+  // Panes
+  splitPane(opts: PaneSplitOptions): PaneHandle!ZmuxError
+  selectPane(target: string): MuxSnapshot!ZmuxError
+  renamePane(target: string, title: string, custom?: boolean): MuxSnapshot!ZmuxError
+  respawnPane(target: string, kill?: boolean): MuxSnapshot!ZmuxError
+  closePane(target: string, opts?: CloseOptions): MuxSnapshot!ZmuxError
+  zoomPane(target: string, zoomed?: boolean): MuxSnapshot!ZmuxError
+  resizeSplit(target: string, opts: { splitId?: string; ratio?: number; delta?: number }): MuxSnapshot!ZmuxError
+  setMetadata(target: string, opts: { set?: Readonly<Record<string, string>>; remove?: ReadonlyArray<string>; replace?: boolean }): PaneMetadataResult!ZmuxError
+  recordPane(target: string, opts: { action: "start" | "stop" | "status"; path?: string; format?: "asciicast-v2"; maxBytes?: number }): PaneRecordResult!ZmuxError
+  waitPane(target: string, condition: WaitCondition): WaitResult!ZmuxError
+  execPane(target: string, command: string, opts?: ExecOptions): ExecResult!ZmuxError
+  signalPane(target: string, signal: string | number, opts?: SignalOptions): SignalResult!ZmuxError
+
+  // Clients & Multiplayer
+  listClients(): ReadonlyArray<ClientInfo>!ZmuxError
+  setClientMode(clientId: string, mode: ClientMode): ClientInfo!ZmuxError
+  detachClient(clientId: string): OkResult!ZmuxError
+  switchClient(clientId: string, target: string): MuxSnapshot!ZmuxError
+  subscribeEvents(panes: ReadonlyArray<string>): SubscribeEventsResult!ZmuxError
+  attach(target: string, opts?: AttachOptions): AttachedPane!ZmuxError!Scope.Scope
+
+  // Events
+  events: Stream.Stream<ZmuxNotification>
+}
+
+const SessionListSchema = Schema.Array(SessionListItem)
+const ClientListSchema = Schema.Array(ClientInfo)
+
+function buildSendPayload(
+  target: string,
+  data: string | Uint8Array | SendInput
+): Readonly<Record<string, unknown>>!! {
+  if (typeof data === "string") {
+    return { sessionId: target, text: data }
+  }
+  if (data instanceof Uint8Array) {
+    return {
+      sessionId: target,
+      dataBase64: sync((bytes) => encodeBase64(bytes), data)
+    }
+  }
+  return {
+    sessionId: target,
+    ...(data.text !== undefined ? { text: data.text } : {}),
+    ...(data.enter !== undefined ? { enter: data.enter } : {}),
+    ...(data.dataBase64 !== undefined ? { dataBase64: data.dataBase64 } : {})
+  }
+}
+
+function isNotificationForAttachment(
+  notification: ZmuxNotification,
+  paneId: string,
+  sessionId: string,
+  clientId: string
+): boolean {
+  const params = notification.params as unknown as Record<string, unknown>
+  if (typeof params.pane_id === "string" && params.pane_id === paneId) return true
+  if (
+    typeof params.session_id === "string" &&
+    (params.session_id === paneId || params.session_id === sessionId)
+  ) {
+    return true
+  }
+  if (typeof params.client_id === "string" && params.client_id === clientId) return true
+  return false
+}
+
+function isDetachedForClient(notification: ZmuxNotification, clientId: string): boolean {
+  if (notification.method !== "client_detached") return false
+  return notification.params.client_id === clientId
+}
+
+function decodeResult<A, I>(
+  schema: Schema.Codec<A, I>,
+  raw: unknown,
+  method: string
+): A!ZmuxProtocolError {
+  return Schema.decodeUnknownEffect(schema)(raw) catch (err) => {
+    throw new ZmuxProtocolError({
+      message: `Invalid response payload for "${method}": ${String(err)}`,
+      method,
+      detail: "schema_mismatch",
+      cause: err
+    })
+  }
+}
+
+function acquireNotificationStream(
+  transport: ZmuxTransportService
+): Stream.Stream<ZmuxNotification>!!Scope.Scope {
+  if (transport.subscribeNotifications !== undefined) {
+    const sub = transport.subscribeNotifications()
+    return Stream.fromSubscription(sub)
+  }
+  const queue = transport.notifications.toQueue({ capacity: "unbounded" })
+  return Stream.fromQueue(queue)
+}
+
+function buildClientService(transport: ZmuxTransportService): ZmuxClientService!! {
+  const clientReadOnlyRefs = Ref.make<ReadonlyMap<string, Ref.Ref<boolean>>>(new Map())
+
+  function rpc<A, I>(
+    method: string,
+    schema: Schema.Codec<A, I>,
+    params?: Readonly<Record<string, unknown>>,
+    options?: ZmuxRequestOptions
+  ): A!ZmuxError {
+    const raw = transport.request(method, params, options)
+    return decodeResult(schema, raw, method)
+  }
+
+  function updateLocalReadOnly(clientId: string, readOnly: boolean): void!! {
+    const refs = Ref.get(clientReadOnlyRefs)
+    const ref = refs.get(clientId)
+    if (ref !== undefined) {
+      Ref.set(ref, readOnly)
+    }
+  }
+
+  function registerReadOnlyRef(clientId: string, ref: Ref.Ref<boolean>): void!! {
+    Ref.update(clientReadOnlyRefs, (prev) => {
+      const next = new Map(prev)
+      next.set(clientId, ref)
+      return next
+    })
+  }
+
+  function unregisterReadOnlyRef(clientId: string): void!! {
+    Ref.update(clientReadOnlyRefs, (prev) => {
+      const next = new Map(prev)
+      next.delete(clientId)
+      return next
+    })
+  }
+
+  const serviceImpl: ZmuxClientService = {
+    ping() {
+      return rpc("daemon.ping", PingResult, {})
+    },
+
+    snapshot() {
+      return rpc("mux.snapshot", MuxSnapshot, {})
+    },
+
+    shutdown() {
+      return rpc("daemon.shutdown", OkResult, {})
+    },
+
+    listSessions() {
+      return rpc("session.list", SessionListSchema, {})
+    },
+
+    createSession(opts) {
+      return rpc(
+        "session.create",
+        SessionCreateResult,
+        (opts ?? {}) as Readonly<Record<string, unknown>>
+      )
+    },
+
+    sessionInfo(target) {
+      return rpc("session.info", SessionInfo, { sessionId: target }, { target })
+    },
+
+    terminateSession(target) {
+      return rpc("session.terminate", OkResult, { sessionId: target }, { target })
+    },
+
+    renameSession(target, name) {
+      return rpc("session.rename", MuxSnapshot, { sessionId: target, name }, { target })
+    },
+
+    resize(target, cols, rows) {
+      return rpc("session.resize", OkResult, { sessionId: target, cols, rows }, { target })
+    },
+
+    capture(target, opts) {
+      const params: Record<string, unknown> = { sessionId: target }
+      if (opts?.lines !== undefined) params.lines = opts.lines
+      if (opts?.format !== undefined) params.format = opts.format
+      return rpc("session.capture", CaptureResult, params, { target })
+    },
+
+    screen(target, opts) {
+      const params: Record<string, unknown> = { sessionId: target }
+      if (opts?.includeScrollback !== undefined) params.includeScrollback = opts.includeScrollback
+      if (opts?.includeCells !== undefined) params.includeCells = opts.includeCells
+      if (opts?.includeAnsiRestore !== undefined) params.includeAnsiRestore = opts.includeAnsiRestore
+      return rpc("session.screen", ScreenResult, params, { target })
+    },
+
+    send(target, data) {
+      const payload = buildSendPayload(target, data)
+      return rpc("session.send", OkResult, payload, { target })
+    },
+
+    sendKey(target, key) {
+      return rpc("session.sendKey", OkResult, { sessionId: target, key }, { target })
+    },
+
+    newWindow(opts) {
+      return rpc(
+        "window.new",
+        PaneHandle,
+        opts as Readonly<Record<string, unknown>>,
+        opts.sessionId !== undefined ? { target: opts.sessionId } : undefined
+      )
+    },
+
+    selectWindow(target) {
+      return rpc("window.select", MuxSnapshot, { windowId: target }, { target })
+    },
+
+    renameWindow(target, name) {
+      return rpc("window.rename", MuxSnapshot, { windowId: target, name }, { target })
+    },
+
+    closeWindow(target, opts) {
+      const params: Record<string, unknown> = { windowId: target }
+      if (opts?.force !== undefined) params.force = opts.force
+      return rpc("window.close", MuxSnapshot, params, { target })
+    },
+
+    splitPane(opts) {
+      const target = opts.paneId ?? opts.targetPaneId ?? opts.target ?? opts.sessionId ?? opts.id
+      return rpc(
+        "pane.split",
+        PaneHandle,
+        opts as Readonly<Record<string, unknown>>,
+        target !== undefined ? { target } : undefined
+      )
+    },
+
+    selectPane(target) {
+      return rpc("pane.select", MuxSnapshot, { paneId: target }, { target })
+    },
+
+    renamePane(target, title, custom) {
+      const params: Record<string, unknown> = { paneId: target, title }
+      if (custom !== undefined) params.custom = custom
+      return rpc("pane.rename", MuxSnapshot, params, { target })
+    },
+
+    respawnPane(target, kill) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (kill !== undefined) params.kill = kill
+      return rpc("pane.respawn", MuxSnapshot, params, { target })
+    },
+
+    closePane(target, opts) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (opts?.force !== undefined) params.force = opts.force
+      return rpc("pane.close", MuxSnapshot, params, { target })
+    },
+
+    zoomPane(target, zoomed) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (zoomed !== undefined) params.zoomed = zoomed
+      return rpc("pane.zoom", MuxSnapshot, params, { target })
+    },
+
+    resizeSplit(target, opts) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (opts.splitId !== undefined) params.splitId = opts.splitId
+      if (opts.ratio !== undefined) params.ratio = opts.ratio
+      if (opts.delta !== undefined) params.delta = opts.delta
+      return rpc("pane.resizeSplit", MuxSnapshot, params, { target })
+    },
+
+    setMetadata(target, opts) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (opts.set !== undefined) params.set = opts.set
+      if (opts.remove !== undefined) params.remove = opts.remove
+      if (opts.replace !== undefined) params.replace = opts.replace
+      return rpc("pane.metadata", PaneMetadataResult, params, { target })
+    },
+
+    recordPane(target, opts) {
+      const params: Record<string, unknown> = { paneId: target, action: opts.action }
+      if (opts.path !== undefined) params.path = opts.path
+      if (opts.format !== undefined) params.format = opts.format
+      if (opts.maxBytes !== undefined) params.maxBytes = opts.maxBytes
+      return rpc("pane.record", PaneRecordResult, params, { target })
+    },
+
+    waitPane(target, condition) {
+      const params: Record<string, unknown> = { paneId: target }
+      if (condition.pattern !== undefined) params.pattern = condition.pattern
+      if (condition.regex !== undefined) params.regex = condition.regex
+      if (condition.exit !== undefined) params.exit = condition.exit
+      if (condition.idleMs !== undefined) params.idleMs = condition.idleMs
+      if (condition.promptState !== undefined) params.promptState = condition.promptState
+      if (condition.agentStatus !== undefined) params.agentStatus = condition.agentStatus
+      if (condition.timeoutMs !== undefined) params.timeoutMs = condition.timeoutMs
+      const rpcTimeoutMs = (condition.timeoutMs ?? 30_000) + 5_000
+      return rpc("pane.wait", WaitResult, params, { target, timeoutMs: rpcTimeoutMs })
+    },
+
+    execPane(target, command, opts) {
+      const params: Record<string, unknown> = { paneId: target, command }
+      if (opts?.timeoutMs !== undefined) params.timeoutMs = opts.timeoutMs
+      if (opts?.captureOutput !== undefined) params.captureOutput = opts.captureOutput
+      const rpcTimeoutMs = (opts?.timeoutMs ?? 30_000) + 5_000
+      return rpc("pane.exec", ExecResult, params, { target, timeoutMs: rpcTimeoutMs })
+    },
+
+    signalPane(target, signal, opts) {
+      const params: Record<string, unknown> = { paneId: target, signal }
+      if (opts?.group !== undefined) params.group = opts.group
+      return rpc("pane.signal", SignalResult, params, { target })
+    },
+
+    listClients() {
+      return rpc("client.list", ClientListSchema, {})
+    },
+
+    setClientMode(clientId, mode) {
+      const params: Record<string, unknown> = { clientId }
+      if (mode.readOnly !== undefined) params.readOnly = mode.readOnly
+      if (mode.resizePolicy !== undefined) params.resizePolicy = mode.resizePolicy
+      const updated = rpc("client.setMode", ClientInfo, params, { clientId })
+      const nextReadOnly = updated.readOnly ?? mode.readOnly
+      if (nextReadOnly !== undefined) {
+        updateLocalReadOnly(clientId, nextReadOnly)
+      }
+      return updated
+    },
+
+    detachClient(clientId) {
+      const res = rpc("client.detach", OkResult, { clientId }, { clientId })
+      unregisterReadOnlyRef(clientId)
+      return res
+    },
+
+    switchClient(clientId, target) {
+      return rpc("client.switch", MuxSnapshot, { clientId, paneId: target }, { clientId, target })
+    },
+
+    subscribeEvents(panes) {
+      return rpc("events.subscribe", SubscribeEventsResult, { panes: [...panes] })
+    },
+
+    attach(target, opts) {
+      // Subscribe to transport notifications BEFORE calling `client.attach` so no
+      // output or lifecycle events arriving immediately after attach are missed.
+      const outputNotificationStream = acquireNotificationStream(transport)
+      const eventNotificationStream = acquireNotificationStream(transport)
+
+      const attachParams: Record<string, unknown> = { paneId: target }
+      if (opts?.rows !== undefined) attachParams.rows = opts.rows
+      if (opts?.cols !== undefined) attachParams.cols = opts.cols
+      if (opts?.createIfMissing !== undefined) attachParams.createIfMissing = opts.createIfMissing
+      if (opts?.resumeFromOffset !== undefined) attachParams.resumeFromOffset = opts.resumeFromOffset
+      if (opts?.resumeGeneration !== undefined) attachParams.resumeGeneration = opts.resumeGeneration
+      if (opts?.readOnly !== undefined) attachParams.readOnly = opts.readOnly
+      if (opts?.resizePolicy !== undefined) attachParams.resizePolicy = opts.resizePolicy
+      if (opts?.replayMode !== undefined) attachParams.replayMode = opts.replayMode
+
+      const attached = Effect.acquireRelease(
+        () => rpc("client.attach", AttachResult, attachParams, { target }),
+        (res) => {
+          unregisterReadOnlyRef(res.clientId)
+          transport.request("client.detach", { clientId: res.clientId }, { clientId: res.clientId }) catch () => undefined
+        }
+      )
+
+      const initialReadOnly = attached.readOnly ?? opts?.readOnly ?? false
+      const readOnlyRef = Ref.make(initialReadOnly)
+      registerReadOnlyRef(attached.clientId, readOnlyRef)
+
+      const replayBytes = sync((b64) => decodeBase64(b64), attached.replayBase64)
+
+      const reconciler = sync(
+        (paneId, generation, endOffset) => new OutputReconciler(paneId, generation, endOffset),
+        attached.paneId,
+        attached.generation,
+        attached.replayEndOffset
+      )
+
+      const liveOutput = outputNotificationStream
+        .takeUntil((n) => isDetachedForClient(n, attached.clientId), { excludeLast: true })
+        .mapEffect((n) => {
+          if (n.method === "pane_output") {
+            return sync((r, params) => r.applyOutput(params), reconciler, n.params)
+          }
+          if (n.method === "pane_output_dropped") {
+            sync((r, params) => r.applyDropped(params), reconciler, n.params)
+            return new Uint8Array(0)
+          }
+          if (n.method === "pane_respawned") {
+            sync((r, params) => r.applyRespawned(params), reconciler, n.params)
+            return new Uint8Array(0)
+          }
+          return new Uint8Array(0)
+        })
+        .filter((bytes) => bytes.byteLength > 0)
+
+      const output =
+        replayBytes.byteLength > 0
+          ? Stream.concat(Stream.make(replayBytes), liveOutput)
+          : liveOutput
+
+      const paneEvents = eventNotificationStream.filter((n) =>
+        isNotificationForAttachment(n, attached.paneId, attached.sessionId, attached.clientId)
+      )
+
+      function assertWritable(method: string): void!ZmuxPermissionError {
+        const ro = Ref.get(readOnlyRef)
+        if (ro) {
+          throw new ZmuxPermissionError({
+            message: `Client "${attached.clientId}" is read-only and cannot invoke "${method}" on pane "${attached.paneId}"`,
+            method,
+            clientId: attached.clientId,
+            target: attached.paneId
+          })
+        }
+      }
+
+      const handle: AttachedPane = {
+        clientId: attached.clientId,
+        sessionId: attached.sessionId,
+        windowId: attached.windowId,
+        paneId: attached.paneId,
+        rows: attached.rows,
+        cols: attached.cols,
+        created: attached.created,
+        exited: attached.exited,
+        exitCode: attached.exitCode,
+        signal: attached.signal,
+        generation: attached.generation,
+        replayBytes,
+        replayStartOffset: attached.replayStartOffset,
+        replayEndOffset: attached.replayEndOffset,
+        ...(attached.resumed !== undefined ? { resumed: attached.resumed } : {}),
+        isReadOnly: Ref.get(readOnlyRef),
+        output,
+        events: paneEvents,
+        write(data) {
+          assertWritable("session.send")
+          return serviceImpl.send(attached.paneId, data)
+        },
+        sendKey(key) {
+          assertWritable("session.sendKey")
+          return serviceImpl.sendKey(attached.paneId, key)
+        },
+        resize(cols, rows) {
+          assertWritable("session.resize")
+          return serviceImpl.resize(attached.paneId, cols, rows)
+        },
+        setReadOnly(readOnly) {
+          return serviceImpl.setClientMode(attached.clientId, { readOnly })
+        },
+        setMode(mode) {
+          return serviceImpl.setClientMode(attached.clientId, mode)
+        }
+      }
+
+      return handle
+    },
+
+    events: transport.notifications
+  }
+
+  return serviceImpl
+}
+
+export service ZmuxClient: ZmuxClientService {
+  /**
+   * Build `ZmuxClient` from any provided `ZmuxTransport` layer.
+   */
+  static live: Layer.Layer<ZmuxClient, never, ZmuxTransport> = Layer.effect(ZmuxClient) {
+    const transport = ZmuxTransport()
+    return buildClientService(transport)
+  }
+
+  /**
+   * Convenience layer connecting directly to a local `zmuxd` UNIX-domain socket.
+   */
+  static unix(
+    socketPath?: string,
+    options?: UnixTransportOptions
+  ): Layer.Layer<ZmuxClient, ZmuxConnectionError | ZmuxTimeoutError> {
+    return Layer.provide(ZmuxClient.live, ZmuxTransport.unix(socketPath, options))
+  }
+
+  /**
+   * Convenience layer connecting to a `zmux-ws` or Cloudflare Worker WebSocket bridge.
+   */
+  static webSocket(
+    url: string,
+    options?: WebSocketTransportOptions
+  ): Layer.Layer<ZmuxClient, ZmuxConnectionError | ZmuxTimeoutError> {
+    return Layer.provide(ZmuxClient.live, ZmuxTransport.webSocket(url, options))
+  }
+
+  /**
+   * Convenience layer backed by an in-memory handler map for deterministic tests.
+   */
+  static memory(handlers: MemoryHandlers): Layer.Layer<ZmuxClient> {
+    return Layer.provide(ZmuxClient.live, ZmuxTransport.memory(handlers))
+  }
+}

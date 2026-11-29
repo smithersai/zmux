@@ -1,0 +1,517 @@
+import { describe, expect, it } from "@effect/vitest"
+import {
+  ZmuxClient,
+  ZmuxNotFoundError,
+  ZmuxPermissionError,
+  ZmuxProtocolError,
+  ZmuxRpcError,
+  ZmuxTransport,
+  type ClientInfo,
+  type MuxSnapshot,
+  type PingResult,
+  type ScreenResult,
+  type SessionCreateResult,
+  type SessionInfo,
+  type SessionListItem
+} from "../src/index.ts"
+import { decodeUtf8, encodeBase64, encodeUtf8 } from "../src/internal/wire.ts"
+
+const samplePing: PingResult = {
+  version: "0.5.0",
+  pid: 4242,
+  socketPath: "/tmp/zmux-test/sessions.sock",
+  sessions: 1,
+  panes: 1,
+  livePanes: 1,
+  connections: 1,
+  droppedEvents: 0,
+  rejectedConnections: 0
+}
+
+const sampleSessionInfo: SessionInfo = {
+  id: "pane-1",
+  title: "work",
+  pid: 9001,
+  state: "running",
+  cwd: "/tmp",
+  shell: "/bin/sh",
+  scrollbackBytes: 1024,
+  exitStatus: null,
+  exitCode: null,
+  signal: null,
+  generation: 1
+}
+
+const sampleCreateResult: SessionCreateResult = {
+  ...sampleSessionInfo,
+  sessionId: "sess-1",
+  windowId: "win-1",
+  paneId: "pane-1"
+}
+
+const sampleListItem: SessionListItem = {
+  ...sampleSessionInfo,
+  sessionId: "sess-1",
+  sessionName: "work",
+  windowId: "win-1",
+  paneId: "pane-1",
+  paneTitle: "work"
+}
+
+const sampleClientInfo: ClientInfo = {
+  id: "client-1",
+  sessionId: "sess-1",
+  windowId: "win-1",
+  paneId: "pane-1",
+  rows: 24,
+  cols: 80,
+  active: true,
+  readOnly: false,
+  resizePolicy: "latest"
+}
+
+const sampleSnapshot: MuxSnapshot = {
+  sessions: [
+    {
+      id: "sess-1",
+      name: "work",
+      activeWindowId: "win-1",
+      windows: [
+        {
+          id: "win-1",
+          sessionId: "sess-1",
+          index: 0,
+          name: "main",
+          activePaneId: "pane-1",
+          layout: { kind: "leaf", paneId: "pane-1" },
+          panes: [
+            {
+              id: "pane-1",
+              windowId: "win-1",
+              sessionId: "sess-1",
+              index: 0,
+              title: "work",
+              hasCustomTitle: false,
+              state: "running",
+              generation: 1,
+              pid: 9001,
+              rows: 24,
+              cols: 80,
+              cwd: "/tmp",
+              command: "/bin/sh",
+              alerts: {
+                activity: false,
+                bell: false,
+                exited: false,
+                lastActivityMs: 0,
+                lastBellMs: 0
+              }
+            }
+          ],
+          zoomedPaneId: null
+        }
+      ]
+    }
+  ],
+  clients: [sampleClientInfo],
+  keyBindings: []
+}
+
+const sampleScreen: ScreenResult = {
+  rows: 24,
+  cols: 80,
+  cursor: { row: 0, col: 5, visible: true },
+  altScreen: false,
+  title: "work",
+  cwd: "/tmp",
+  promptState: "prompt",
+  lastCommandExitCode: 0,
+  commandSeq: 2,
+  agentStatus: "idle",
+  modes: {
+    decckm: false,
+    origin: false,
+    autowrap: true,
+    cursorVisible: true,
+    altScreen: false,
+    mouseMode: "none",
+    mouseSgr: false,
+    focusEvents: false,
+    bracketedPaste: false,
+    syncOutput: false,
+    insertMode: false,
+    linefeedMode: false
+  },
+  text: "hello\n",
+  lines: ["hello"],
+  cells: [[{ char: "h", width: 1, bold: true, fg: { kind: "rgb", r: 255, g: 255, b: 255 } }]],
+  ansiRestore: "\u001b[1mh"
+}
+
+describe("ZmuxClient (memory transport)", () => {
+  it.effect("covers daemon, session, window, pane, and client RPC methods") {
+    const mem = Effect.scoped {
+      const handle = ZmuxTransport.makeMemory({
+        "daemon.ping": () => samplePing,
+        "mux.snapshot": () => sampleSnapshot,
+        "daemon.shutdown": () => ({ ok: true }),
+        "session.list": () => [sampleListItem],
+        "session.create": () => sampleCreateResult,
+        "session.info": () => sampleSessionInfo,
+        "session.terminate": () => ({ ok: true }),
+        "session.rename": () => sampleSnapshot,
+        "session.resize": () => ({ ok: true }),
+        "session.capture": (p) => ({
+          sessionId: String(p?.sessionId ?? "pane-1"),
+          text: "captured",
+          textBase64: encodeBase64(encodeUtf8("captured")),
+          ...(p?.format === "cells" ? { cells: [[{ char: "c", width: 1 }]] } : {})
+        }),
+        "session.screen": () => sampleScreen,
+        "session.send": () => ({ ok: true }),
+        "session.sendKey": () => ({ ok: true }),
+        "window.new": () => ({ sessionId: "sess-1", windowId: "win-2", paneId: "pane-2", generation: 1 }),
+        "window.select": () => sampleSnapshot,
+        "window.rename": () => sampleSnapshot,
+        "window.close": () => sampleSnapshot,
+        "pane.split": () => ({ sessionId: "sess-1", windowId: "win-1", paneId: "pane-3", generation: 1 }),
+        "pane.select": () => sampleSnapshot,
+        "pane.rename": () => sampleSnapshot,
+        "pane.respawn": () => sampleSnapshot,
+        "pane.close": () => sampleSnapshot,
+        "pane.zoom": () => sampleSnapshot,
+        "pane.resizeSplit": () => sampleSnapshot,
+        "pane.metadata": () => ({ paneId: "pane-1", metadata: { role: "driver" } }),
+        "pane.record": () => ({
+          paneId: "pane-1",
+          recording: true,
+          path: "/tmp/out.cast",
+          format: "asciicast-v2",
+          bytesWritten: 128,
+          startedAtMs: 1000
+        }),
+        "pane.wait": () => ({
+          matched: true,
+          reason: "pattern",
+          matchText: "READY",
+          exitCode: null,
+          signal: null,
+          generation: 1,
+          offset: 42
+        }),
+        "pane.exec": () => ({
+          paneId: "pane-1",
+          exitCode: 0,
+          signal: null,
+          output: "ok\n",
+          outputBase64: encodeBase64(encodeUtf8("ok\n")),
+          timedOut: false,
+          durationMs: 12
+        }),
+        "pane.signal": (p) => ({
+          ok: true,
+          paneId: String(p?.paneId ?? "pane-1"),
+          signal: String(p?.signal ?? "SIGINT")
+        }),
+        "client.list": () => [sampleClientInfo],
+        "client.setMode": (p) => ({
+          ...sampleClientInfo,
+          id: String(p?.clientId ?? "client-1"),
+          ...(typeof p?.readOnly === "boolean" ? { readOnly: p.readOnly } : {}),
+          ...(typeof p?.resizePolicy === "string" ? { resizePolicy: p.resizePolicy } : {})
+        }),
+        "client.detach": () => ({ ok: true }),
+        "client.switch": () => sampleSnapshot,
+        "events.subscribe": (p) => ({
+          ok: true,
+          all: false,
+          panes: (p?.panes as ReadonlyArray<string>) ?? []
+        })
+      })
+
+      const clientLayer = Layer.provide(ZmuxClient.live, handle.layer)
+
+      provide clientLayer {
+        expect((ZmuxClient.ping()).version).toBe("0.5.0")
+        expect((ZmuxClient.snapshot()).sessions.length).toBe(1)
+        expect((ZmuxClient.shutdown()).ok).toBe(true)
+
+        expect((ZmuxClient.listSessions()).length).toBe(1)
+        expect((ZmuxClient.createSession({ name: "work", rows: 24, cols: 80 })).paneId).toBe("pane-1")
+        expect((ZmuxClient.sessionInfo("pane-1")).pid).toBe(9001)
+        expect((ZmuxClient.terminateSession("pane-1")).ok).toBe(true)
+        expect((ZmuxClient.renameSession("sess-1", "renamed")).sessions.length).toBe(1)
+        expect((ZmuxClient.resize("pane-1", 100, 40)).ok).toBe(true)
+
+        const capPlain = ZmuxClient.capture("pane-1", { lines: 50, format: "plain" })
+        expect(capPlain.text).toBe("captured")
+        const capCells = ZmuxClient.capture("pane-1", { format: "cells" })
+        expect(capCells.cells?.[0]?.[0]?.char).toBe("c")
+
+        const scr = ZmuxClient.screen("pane-1", { includeCells: true, includeAnsiRestore: true })
+        expect(scr.text).toBe("hello\n")
+        expect(scr.ansiRestore).toBe("\u001b[1mh")
+
+        expect((ZmuxClient.send("pane-1", "echo hi\n")).ok).toBe(true)
+        expect((ZmuxClient.send("pane-1", new Uint8Array([0x61, 0x62]))).ok).toBe(true)
+        expect((ZmuxClient.send("pane-1", { text: "ls", enter: true })).ok).toBe(true)
+        expect((ZmuxClient.sendKey("pane-1", "C-c")).ok).toBe(true)
+
+        expect((ZmuxClient.newWindow({ sessionId: "sess-1", name: "logs" })).windowId).toBe("win-2")
+        expect((ZmuxClient.selectWindow("win-2")).sessions.length).toBe(1)
+        expect((ZmuxClient.renameWindow("win-2", "build")).sessions.length).toBe(1)
+        expect((ZmuxClient.closeWindow("win-2", { force: true })).sessions.length).toBe(1)
+
+        expect((ZmuxClient.splitPane({ paneId: "pane-1", axis: "horizontal" })).paneId).toBe("pane-3")
+        expect((ZmuxClient.selectPane("pane-3")).sessions.length).toBe(1)
+        expect((ZmuxClient.renamePane("pane-3", "worker", true)).sessions.length).toBe(1)
+        expect((ZmuxClient.respawnPane("pane-3", true)).sessions.length).toBe(1)
+        expect((ZmuxClient.zoomPane("pane-3", true)).sessions.length).toBe(1)
+        expect((ZmuxClient.resizeSplit("pane-3", { ratio: 0.4 })).sessions.length).toBe(1)
+        expect((ZmuxClient.setMetadata("pane-3", { set: { role: "driver" } })).metadata.role).toBe("driver")
+        expect((ZmuxClient.recordPane("pane-3", { action: "start", path: "/tmp/out.cast" })).recording).toBe(true)
+        expect((ZmuxClient.waitPane("pane-1", { pattern: "READY", timeoutMs: 2000 })).matched).toBe(true)
+        expect((ZmuxClient.execPane("pane-1", "echo ok", { timeoutMs: 2000 })).output).toBe("ok\n")
+        expect((ZmuxClient.signalPane("pane-1", "SIGINT", { group: true })).signal).toBe("SIGINT")
+        expect((ZmuxClient.closePane("pane-3", { force: true })).sessions.length).toBe(1)
+
+        expect((ZmuxClient.listClients()).length).toBe(1)
+        const updatedMode = ZmuxClient.setClientMode("client-1", { readOnly: true, resizePolicy: "smallest" })
+        expect(updatedMode.readOnly).toBe(true)
+        expect(updatedMode.resizePolicy).toBe("smallest")
+        expect((ZmuxClient.switchClient("client-1", "pane-1")).sessions.length).toBe(1)
+        expect((ZmuxClient.subscribeEvents(["pane-1"])).panes).toEqual(["pane-1"])
+        expect((ZmuxClient.detachClient("client-1")).ok).toBe(true)
+      }
+
+      return handle.requests()
+    }
+
+    expect(mem.length).toBeGreaterThan(30)
+    const sendReqs = mem.filter((r) => r.method === "session.send")
+    expect(sendReqs.length).toBe(3)
+    expect(sendReqs[0]?.params).toEqual({ sessionId: "pane-1", text: "echo hi\n" })
+    expect(sendReqs[1]?.params).toEqual({ sessionId: "pane-1", dataBase64: "YWI=" })
+    expect(sendReqs[2]?.params).toEqual({ sessionId: "pane-1", text: "ls", enter: true })
+  }
+
+  it.effect("enforces readOnly viewer vs writable driver mode on AttachedPane and via setClientMode") {
+    Effect.scoped {
+      const handle = ZmuxTransport.makeMemory({
+        "client.attach": (p) => ({
+          clientId: "viewer-1",
+          sessionId: "sess-1",
+          windowId: "win-1",
+          paneId: "pane-1",
+          rows: 24,
+          cols: 80,
+          created: false,
+          exited: false,
+          exitCode: null,
+          signal: null,
+          generation: 1,
+          replayBase64: "",
+          replayStartOffset: 0,
+          replayEndOffset: 0,
+          readOnly: Boolean(p?.readOnly)
+        }),
+        "client.setMode": (p) => ({
+          ...sampleClientInfo,
+          id: String(p?.clientId ?? "viewer-1"),
+          ...(typeof p?.readOnly === "boolean" ? { readOnly: p.readOnly } : {}),
+          ...(typeof p?.resizePolicy === "string" ? { resizePolicy: p.resizePolicy } : {})
+        }),
+        "client.detach": () => ({ ok: true }),
+        "session.send": () => ({ ok: true }),
+        "session.sendKey": () => ({ ok: true }),
+        "session.resize": () => ({ ok: true })
+      })
+
+      const clientLayer = Layer.provide(ZmuxClient.live, handle.layer)
+
+      provide clientLayer {
+        Effect.scoped {
+          const pane = ZmuxClient.attach("pane-1", { readOnly: true })
+          expect(pane.isReadOnly()).toBe(true)
+
+          // Viewer cannot write, sendKey, or resize
+          const writeExit = exit(pane.write("blocked"))
+          expect(Exit.isFailure(writeExit)).toBe(true)
+          if (writeExit is Exit.Failure(let cause)) {
+            const err = Cause.squash(cause)
+            expect(err instanceof ZmuxPermissionError).toBe(true)
+          }
+
+          const keyExit = exit(pane.sendKey("Enter"))
+          expect(Exit.isFailure(keyExit)).toBe(true)
+          if (keyExit is Exit.Failure(let cause)) {
+            expect(Cause.squash(cause) instanceof ZmuxPermissionError).toBe(true)
+          }
+
+          const resizeExit = exit(pane.resize(120, 40))
+          expect(Exit.isFailure(resizeExit)).toBe(true)
+          if (resizeExit is Exit.Failure(let cause)) {
+            expect(Cause.squash(cause) instanceof ZmuxPermissionError).toBe(true)
+          }
+
+          // Verify blocked writes never hit transport
+          const reqsBefore = handle.requests()
+          expect(reqsBefore.some((r) => r.method === "session.send" || r.method === "session.resize")).toBe(false)
+
+          // Promote viewer -> writable driver
+          pane.setReadOnly(false)
+          expect(pane.isReadOnly()).toBe(false)
+          expect((pane.write("allowed")).ok).toBe(true)
+          expect((pane.sendKey("Enter")).ok).toBe(true)
+          expect((pane.resize(100, 30)).ok).toBe(true)
+
+          // Demote driver -> readOnly viewer via ZmuxClient.setClientMode
+          ZmuxClient.setClientMode(pane.clientId, { readOnly: true, resizePolicy: "none" })
+          expect(pane.isReadOnly()).toBe(true)
+          const blockedAgain = exit(pane.write("blocked again"))
+          expect(Exit.isFailure(blockedAgain)).toBe(true)
+          if (blockedAgain is Exit.Failure(let cause)) {
+            expect(Cause.squash(cause) instanceof ZmuxPermissionError).toBe(true)
+          }
+        }
+      }
+
+      // Leaving inner scope automatically called client.detach
+      const finalReqs = handle.requests()
+      expect(finalReqs.some((r) => r.method === "client.detach" && r.params?.clientId === "viewer-1")).toBe(true)
+    }
+  }
+
+  it.effect("streams replay + deduplicated live pane output and detaches cleanly on scope exit") {
+    Effect.scoped {
+      const handle = ZmuxTransport.makeMemory({
+        "client.attach": (_p, ctx) => {
+          // Emit an overlapping chunk (bytes 0..5 already covered by replay) and a partial overlap (3..9)
+          ctx.emit({
+            method: "pane_output",
+            params: {
+              pane_id: "pane-1",
+              data_base64: encodeBase64(encodeUtf8("hello")),
+              offset: 0,
+              generation: 1
+            }
+          })
+          ctx.emit({
+            method: "pane_output",
+            params: {
+              pane_id: "pane-1",
+              data_base64: encodeBase64(encodeUtf8("lo world")),
+              offset: 3,
+              generation: 1
+            }
+          })
+          // Unrelated pane should be filtered out
+          ctx.emit({
+            method: "pane_output",
+            params: {
+              pane_id: "pane-other",
+              data_base64: encodeBase64(encodeUtf8("noise")),
+              offset: 0,
+              generation: 1
+            }
+          })
+          // Generation 2 output
+          ctx.emit({
+            method: "pane_output",
+            params: {
+              pane_id: "pane-1",
+              data_base64: encodeBase64(encodeUtf8("!")),
+              offset: 0,
+              generation: 2
+            }
+          })
+          // Detach terminates output stream cleanly
+          ctx.emit({
+            method: "client_detached",
+            params: { client_id: "c-stream", reason: "remote_detach" }
+          })
+
+          return {
+            clientId: "c-stream",
+            sessionId: "sess-1",
+            windowId: "win-1",
+            paneId: "pane-1",
+            rows: 24,
+            cols: 80,
+            created: false,
+            exited: false,
+            exitCode: null,
+            signal: null,
+            generation: 1,
+            replayBase64: encodeBase64(encodeUtf8("hello")),
+            replayStartOffset: 0,
+            replayEndOffset: 5
+          }
+        },
+        "client.detach": () => ({ ok: true })
+      })
+
+      const clientLayer = Layer.provide(ZmuxClient.live, handle.layer)
+
+      provide clientLayer {
+        Effect.scoped {
+          const pane = ZmuxClient.attach("pane-1")
+          const chunks = Stream.runCollect(pane.output)
+          const combined = sync((cs) => cs.map((c) => decodeUtf8(c)).join(""), chunks)
+          expect(combined).toBe("hello world!")
+
+          const filteredEvents = Stream.runCollect(pane.events.take(4))
+          expect(filteredEvents.length).toBe(4)
+          expect(filteredEvents.every((e) => {
+            if (e.method === "client_detached") return e.params.client_id === "c-stream"
+            if (e.method === "pane_output") return e.params.pane_id === "pane-1"
+            return false
+          })).toBe(true)
+        }
+      }
+
+      const reqs = handle.requests()
+      expect(reqs.filter((r) => r.method === "client.detach").length).toBe(1)
+    }
+  }
+
+  it.effect("maps protocol schema mismatch, missing method, and not-found errors accurately") {
+    const clientLayer = ZmuxClient.memory({
+      "daemon.ping": () => ({ broken: true }),
+      "session.info": () => {
+        throw new ZmuxNotFoundError({ message: "PaneNotFound", code: -32000 })
+      }
+    })
+
+    provide clientLayer {
+      const protoExit = exit(ZmuxClient.ping())
+      expect(Exit.isFailure(protoExit)).toBe(true)
+      if (protoExit is Exit.Failure(let cause)) {
+        const err = Cause.squash(cause)
+        expect(err instanceof ZmuxProtocolError).toBe(true)
+      }
+
+      const notFoundExit = exit(ZmuxClient.sessionInfo("missing-pane"))
+      expect(Exit.isFailure(notFoundExit)).toBe(true)
+      if (notFoundExit is Exit.Failure(let cause)) {
+        const err = Cause.squash(cause)
+        expect(err instanceof ZmuxNotFoundError).toBe(true)
+        if (err is ZmuxNotFoundError) {
+          expect(err.target).toBe("missing-pane")
+          expect(err.method).toBe("session.info")
+        }
+      }
+
+      const missingMethodExit = exit(ZmuxClient.listSessions())
+      expect(Exit.isFailure(missingMethodExit)).toBe(true)
+      if (missingMethodExit is Exit.Failure(let cause)) {
+        const err = Cause.squash(cause)
+        expect(err instanceof ZmuxRpcError).toBe(true)
+        if (err is ZmuxRpcError) {
+          expect(err.code).toBe(-32601)
+          expect(err.kind).toBe("method_not_found")
+        }
+      }
+    }
+  }
+})
