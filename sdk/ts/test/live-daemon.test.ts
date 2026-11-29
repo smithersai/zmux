@@ -451,9 +451,14 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       expect(capPlain.text).toContain("HELLO_V05_EXEC");
 
       // pane.wait + pane.signal
+      // pane.wait scans the pane's raw output, which includes the terminal's
+      // echo of typed input. Each token is typed split by '' so only the
+      // shell's own output can match: WAIT_READY_TS then proves the trap is
+      // installed before SIGUSR1 arrives. Unsplit, the echo matched first and
+      // the default SIGUSR1 action killed the shell.
       await client.send({
         paneId: created.paneId,
-        text: "trap 'echo SIG_TRAPPED_TS' USR1; echo WAIT_READY_TS",
+        text: "trap 'echo SIG_TRAPPED_''TS' USR1; echo WAIT_READY_''TS",
         enter: true,
       });
       const w1 = await client.waitPane({
@@ -474,6 +479,7 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
         timeoutMs: 5000,
       });
       expect(w2.matched).toBe(true);
+      expect(w2.reason).toBe("pattern");
 
       // pane.record start -> status -> stop (asciicast v2)
       const recStart = await client.recordPane({
@@ -483,8 +489,10 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       });
       expect(recStart.recording).toBe(true);
       expect(recStart.format).toBe("asciicast-v2");
-      await client.send({ paneId: created.paneId, text: "echo CAST_LINE", enter: true });
-      await client.waitPane({ paneId: created.paneId, pattern: "CAST_LINE", timeoutMs: 5000 });
+      await client.send({ paneId: created.paneId, text: "echo CAST_''LINE", enter: true });
+      const wCast = await client.waitPane({ paneId: created.paneId, pattern: "CAST_LINE", timeoutMs: 5000 });
+      expect(wCast.matched).toBe(true);
+      expect(wCast.reason).toBe("pattern");
       const recStop = await client.recordPane({ paneId: created.paneId, action: "stop" });
       expect(recStop.recording).toBe(false);
       expect(recStop.bytesWritten).toBeGreaterThan(0);

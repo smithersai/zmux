@@ -291,18 +291,37 @@ test "RateLimiter treats a zero clock reading as a real emit" {
 test "RateLimiter counts every call exactly once across threads" {
     var limiter: RateLimiter = .{ .interval_ms = std.math.maxInt(i64) };
     const Worker = struct {
-        fn run(l: *RateLimiter, admitted: *std.atomic.Value(u64)) void {
+        fn run(l: *RateLimiter, admitted: *std.atomic.Value(u64), reported: *std.atomic.Value(u64)) void {
             for (0..1000) |_| {
-                if (l.admit(1234) != null) _ = admitted.fetchAdd(1, .monotonic);
+                if (l.admit(1234)) |count| {
+                    _ = admitted.fetchAdd(1, .monotonic);
+                    _ = reported.fetchAdd(count, .monotonic);
+                }
             }
         }
     };
     var admitted: std.atomic.Value(u64) = .init(0);
+    var reported: std.atomic.Value(u64) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &limiter, &admitted });
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &limiter, &admitted, &reported });
     for (threads) |t| t.join();
     try std.testing.expectEqual(@as(u64, 1), admitted.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 3999), limiter.suppressed.load(.monotonic));
+    // A caller that loses the race can count itself before the winner swaps
+    // the counter out, so the winner's line reports those calls. Every
+    // suppressed call is either reported by the winner or still pending.
+    const pending = limiter.suppressed.load(.monotonic);
+    try std.testing.expectEqual(@as(u64, 3999), reported.load(.monotonic) + pending);
+}
+
+test "RateLimiter hands calls counted before the swap to the admitted caller" {
+    // The interleaving the threaded test can hit: a loser increments
+    // `suppressed` after the winner's compare-exchange and before its swap.
+    var limiter: RateLimiter = .{ .interval_ms = std.math.maxInt(i64) };
+    limiter.suppressed.store(1, .monotonic);
+    try std.testing.expectEqual(@as(?u64, 1), limiter.admit(1234));
+    try std.testing.expectEqual(@as(u64, 0), limiter.suppressed.load(.monotonic));
+    try std.testing.expectEqual(@as(?u64, null), limiter.admit(1234));
+    try std.testing.expectEqual(@as(u64, 1), limiter.suppressed.load(.monotonic));
 }
 
 test "warnRateLimited below the configured level leaves the limiter untouched" {
