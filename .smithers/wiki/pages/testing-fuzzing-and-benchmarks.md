@@ -40,7 +40,7 @@ Every quality gate in `zmux` is declared as a cacheable target in `PACKAGE.ts` o
 | --- | --- |
 | `uphill --compact` | `.uphill/report.html` in a browser. Uphill also writes `.uphill/report.md` and `.uphill/report.json` beside it. |
 | `node .smithers/scripts/render-pr-audit.mjs` | The terminal. The command prints the six-category Markdown summary and writes no file. Redirect it to keep a copy. |
-| The `uphill` flow, started by hand as "Run Uphill audit" | The output of its one step, `uphill-audit`. The step runs `.smithers/scripts/hosted-uphill.sh`, which ends by printing the same Markdown summary. |
+| A completed Smithers `uphill` job | The output of its one step, `uphill-audit`. The step runs `.smithers/scripts/hosted-uphill.sh`, which ends by printing the same Markdown summary. |
 
 - The flow result holds only the outcome and exit code of each step. The scores are in the step output, and `.uphill/` stays on the job machine.
 - The Passing Metrics column counts scored metrics only. A tripwire such as `zig-dependencies` has no score and is left out.
