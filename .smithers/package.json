@@ -1,0 +1,13 @@
+{
+  "name": "zmux-factory",
+  "private": true,
+  "devDependencies": {
+    "@smthrs/flow": "1.0.0-rc.23",
+    "@smthrs/plan": "1.0.0-rc.23",
+    "@smthrs/sandbox": "1.0.0-rc.23",
+    "@smthrs/targets": "1.0.0-rc.23",
+    "@smthrs/triggers": "1.0.0-rc.23",
+    "smthrs": "1.0.0-rc.23",
+    "effect": "4.1.1"
+  }
+}
