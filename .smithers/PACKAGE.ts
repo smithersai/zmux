@@ -3,7 +3,19 @@ import { Smithers as S } from "@smthrs/targets"
 const node = S.Host.bin("node")
 
 const factorySources = S.Filegroup({
-  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**"] })]
+  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**", "node_modules/**"] })]
+})
+
+const docsSiteSources = S.Filegroup({
+  srcs: [
+    S.file("coding-project.json"),
+    S.file("home.json"),
+    S.file("trust-policy.json"),
+    S.file("views/backpressure/run.mjs"),
+    S.file("views/backpressure/index.html"),
+    S.file("playground/index.html"),
+    S.glob("wiki/**")
+  ]
 })
 
 const validatorInputs = [
@@ -111,6 +123,7 @@ export const Package = S.Package({
   defaultVisibility: "public",
   targets: {
     "factory-sources": factorySources,
+    docsSiteSources,
     "factory-check": factoryCheck,
     "home-check": homeCheck,
     "trust-policy-check": trustPolicyCheck,
