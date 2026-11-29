@@ -32,6 +32,7 @@ import {
 } from "../src/ws-framing.ts";
 import {
   attachXterm,
+  type AttachXtermOptions,
   type WebSocketLike,
   type XtermConnectionStatus,
   type XtermLike,
@@ -569,5 +570,359 @@ describe("@smithers/zmux/xterm adapter", () => {
 
     handle.dispose();
     expect(handle.status).toBe("disposed");
+  });
+
+  const makeAttachResult = (
+    replay = "",
+    overrides: Partial<AttachResult> = {},
+  ): AttachResult => ({
+    clientId: "c-1",
+    sessionId: "s-1",
+    windowId: "w-1",
+    paneId: "p-1",
+    rows: 24,
+    cols: 80,
+    created: false,
+    exited: false,
+    exitCode: null,
+    signal: null,
+    generation: 1,
+    replayBase64: encodeBase64(enc.encode(replay)),
+    replayStartOffset: 0,
+    replayEndOffset: replay.length,
+    ...overrides,
+  });
+
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  function createXtermHarness(
+    opts: Omit<AttachXtermOptions, "url" | "token" | "target" | "webSocketFactory"> & {
+      cols?: number;
+      rows?: number;
+      autoAckResize?: boolean;
+      onReset?: () => void;
+    } = {},
+  ) {
+    const {
+      cols: initCols = 80,
+      rows: initRows = 24,
+      autoAckResize = false,
+      onReset,
+      ...attachOpts
+    } = opts;
+    let cols = initCols;
+    let rows = initRows;
+    const written: string[] = [];
+    const statuses: XtermConnectionStatus[] = [];
+    const attachResults: AttachResult[] = [];
+    const errors: Error[] = [];
+    let onDataCb: ((data: string) => void) | null = null;
+    let onBinaryCb: ((data: string) => void) | null = null;
+    let onResizeCb: ((size: { cols: number; rows: number }) => void) | null = null;
+
+    interface MockSocket {
+      ws: WebSocketLike;
+      sent: Array<{ id: number; method: string; params: Record<string, unknown> }>;
+      closeCount: number;
+      open(): void;
+      notify(method: string, params: Record<string, unknown>): void;
+      notifyOutput(text: string, offset: number, generation?: number): void;
+      respondAttach(replay?: string, overrides?: Partial<AttachResult>): void;
+    }
+    const sockets: MockSocket[] = [];
+
+    const term: XtermLike = {
+      get cols() {
+        return cols;
+      },
+      get rows() {
+        return rows;
+      },
+      write(data) {
+        written.push(typeof data === "string" ? data : dec.decode(data));
+      },
+      onData(cb) {
+        onDataCb = cb;
+        return { dispose() {} };
+      },
+      onBinary(cb) {
+        onBinaryCb = cb;
+        return { dispose() {} };
+      },
+      onResize(cb) {
+        onResizeCb = cb;
+        return { dispose() {} };
+      },
+      ...(onReset ? { reset: onReset } : {}),
+    };
+
+    const handle = attachXterm(term, {
+      url: "ws://127.0.0.1:7681/ws",
+      token: "tok-test",
+      target: "work",
+      reconnect: false,
+      ...attachOpts,
+      onStatus(s, d) {
+        statuses.push(s);
+        attachOpts.onStatus?.(s, d);
+      },
+      onAttach(r) {
+        attachResults.push(r);
+        attachOpts.onAttach?.(r);
+      },
+      onError(e) {
+        errors.push(e);
+        attachOpts.onError?.(e);
+      },
+      webSocketFactory() {
+        const sent: MockSocket["sent"] = [];
+        const entry: MockSocket = {
+          ws: {
+            readyState: 1,
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            send(raw) {
+              const req = JSON.parse(raw) as {
+                id: number;
+                method: string;
+                params?: Record<string, unknown>;
+              };
+              sent.push({ id: req.id, method: req.method, params: req.params ?? {} });
+              if (autoAckResize && req.method === "session.resize") {
+                entry.ws.onmessage?.({
+                  data: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }),
+                });
+              }
+            },
+            close() {
+              entry.closeCount += 1;
+            },
+          },
+          sent,
+          closeCount: 0,
+          open() {
+            entry.ws.onopen?.({});
+          },
+          notify(method, params) {
+            entry.ws.onmessage?.({
+              data: JSON.stringify({ jsonrpc: "2.0", method, params }),
+            });
+          },
+          notifyOutput(text, offset, generation = 1) {
+            entry.notify("pane_output", {
+              pane_id: "p-1",
+              data_base64: encodeBase64(enc.encode(text)),
+              offset,
+              generation,
+            });
+          },
+          respondAttach(replay = "", overrides = {}) {
+            const req = [...sent].reverse().find((r) => r.method === "client.attach");
+            if (!req) throw new Error("no client.attach request recorded");
+            entry.ws.onmessage?.({
+              data: JSON.stringify({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: makeAttachResult(replay, overrides),
+              }),
+            });
+          },
+        };
+        sockets.push(entry);
+        return entry.ws;
+      },
+    });
+
+    return {
+      handle,
+      sockets,
+      get current() {
+        return sockets[sockets.length - 1]!;
+      },
+      written,
+      statuses,
+      attachResults,
+      errors,
+      emitData(data: string) {
+        onDataCb?.(data);
+      },
+      emitBinary(data: string) {
+        onBinaryCb?.(data);
+      },
+      emitResize(nextRows: number, nextCols: number) {
+        if (nextRows > 0 && nextCols > 0) {
+          rows = nextRows;
+          cols = nextCols;
+        }
+        onResizeCb?.({ rows: nextRows, cols: nextCols });
+      },
+    };
+  }
+
+  test("buffers live notifications during attach and preserves detached status", async () => {
+    const h = createXtermHarness();
+    h.current.open();
+    expect(h.current.sent[0]!.method).toBe("client.attach");
+
+    // Queue live chunks while client.attach is in flight (including partial overlap).
+    h.current.notifyOutput("lo world", 3);
+    h.current.notifyOutput("!\n", 11);
+    expect(h.written).toEqual([]);
+
+    h.current.respondAttach("hello");
+    await flushMicrotasks();
+
+    expect(h.written).toEqual(["hello", " world", "!\n"]);
+    expect(h.handle.status).toBe("connected");
+    expect(h.statuses).toEqual(["connected"]);
+    expect(h.handle.nextOffset).toBe(13);
+    expect(h.attachResults.length).toBe(1);
+    h.handle.dispose();
+
+    // Buffered client_detached arriving before attach settles must not be clobbered to connected.
+    const detached = createXtermHarness();
+    detached.current.open();
+    detached.current.notify("client_detached", { client_id: "c-det", reason: "pane_removed" });
+    detached.current.respondAttach("hello", { clientId: "c-det" });
+    await flushMicrotasks();
+
+    expect(detached.handle.status).toBe("disconnected");
+    expect(detached.statuses).toEqual(["disconnected"]);
+    detached.handle.dispose();
+  });
+
+  test("stops drawing already-queued chunks and suppresses post-disposal callbacks", async () => {
+    // Case A: disposal triggered mid-drain (by a queued session_exited) must not draw later queued chunks.
+    const a = createXtermHarness({
+      onExited: () => a.handle.dispose(),
+    });
+    a.current.open();
+    a.current.notifyOutput("before-exit ", 5);
+    a.current.notify("session_exited", {
+      session_id: "p-1",
+      pid: 42,
+      exit_code: 0,
+      signal: null,
+      generation: 1,
+    });
+    a.current.notifyOutput("MUST-NOT-DRAW", 17);
+    a.current.respondAttach("init ");
+    await flushMicrotasks();
+
+    expect(a.written).toEqual(["init ", "before-exit "]);
+    expect(a.handle.status).toBe("disposed");
+    expect(a.statuses).toEqual(["disposed"]);
+    expect(a.attachResults.length).toBe(0);
+    expect(a.errors).toEqual([]);
+
+    // Case B: disposal while client.attach is in flight with queued chunks and pending resize.
+    const b = createXtermHarness();
+    b.current.open();
+    b.emitResize(40, 120);
+    b.current.notifyOutput("queued-before-dispose", 5);
+    b.handle.dispose();
+    b.current.respondAttach("init ");
+    await flushMicrotasks();
+
+    expect(b.written).toEqual([]);
+    expect(b.errors).toEqual([]);
+    expect(b.attachResults.length).toBe(0);
+    expect(b.current.closeCount).toBe(1);
+    expect(b.current.sent.map((r) => r.method)).toEqual(["client.attach"]);
+    expect(b.handle.status).toBe("disposed");
+
+    // Case C: disposal triggered inside terminal.reset() during client_switched skips switched replay write.
+    const c = createXtermHarness({
+      onReset: () => c.handle.dispose(),
+    });
+    c.current.open();
+    c.current.respondAttach("init ");
+    await flushMicrotasks();
+    expect(c.written).toEqual(["init "]);
+
+    c.current.notify("client_switched", {
+      client_id: "c-1",
+      pane_id: "p-2",
+      generation: 1,
+      replayBase64: encodeBase64(enc.encode("switched-after-dispose")),
+      replayStartOffset: 0,
+      replayEndOffset: 22,
+    });
+    expect(c.written).toEqual(["init "]);
+    expect(c.handle.status).toBe("disposed");
+  });
+
+  test("preserves resize ordering across pre-open, in-flight attach, reconnect, and readOnly/none", async () => {
+    let attachIndex = 0;
+    const h = createXtermHarness({
+      autoAckResize: true,
+      onAttach() {
+        if (attachIndex === 1) void h.handle.resize(50, 140);
+      },
+    });
+
+    // Resize before ws.onopen rides directly on client.attach without a duplicate session.resize.
+    h.emitResize(30, 100);
+    h.current.open();
+    expect(h.current.sent.map((r) => `${r.method}:${r.params.rows}x${r.params.cols}`)).toEqual([
+      "client.attach:30x100",
+    ]);
+
+    // Rapid resizes while client.attach is in flight (+ invalid 0x0 ignored).
+    h.emitResize(35, 110);
+    h.emitResize(0, 0);
+    h.emitResize(42, 132);
+    expect(h.current.sent.length).toBe(1);
+
+    attachIndex = 1;
+    h.current.respondAttach("", { rows: 30, cols: 100 });
+    await flushMicrotasks();
+
+    // Coalesced in-flight resize (42x132) must flush BEFORE onAttach's resize (50x140).
+    expect(h.current.sent.map((r) => `${r.method}:${r.params.rows}x${r.params.cols}`)).toEqual([
+      "client.attach:30x100",
+      "session.resize:42x132",
+      "session.resize:50x140",
+    ]);
+
+    // Manual reconnect carries current dimensions and flushes any resize arriving while reconnect attach is in flight.
+    h.handle.reconnectNow();
+    h.current.open();
+    expect(h.current.sent.map((r) => `${r.method}:${r.params.rows}x${r.params.cols}`)).toEqual([
+      "client.attach:42x132",
+    ]);
+
+    h.emitResize(48, 150);
+    attachIndex = 2;
+    h.current.respondAttach("", { clientId: "c-2", rows: 42, cols: 132 });
+    await flushMicrotasks();
+
+    expect(h.current.sent.map((r) => `${r.method}:${r.params.rows}x${r.params.cols}`)).toEqual([
+      "client.attach:42x132",
+      "session.resize:48x150",
+    ]);
+    h.handle.dispose();
+
+    // readOnly and resizePolicy: "none" never forward input/resizes even across in-flight attach.
+    for (const mode of [{ readOnly: true as const }, { resizePolicy: "none" as const }]) {
+      const m = createXtermHarness(mode);
+      m.current.open();
+      m.emitResize(45, 140);
+      m.current.respondAttach("", { clientId: "c-ro" });
+      await flushMicrotasks();
+
+      m.emitResize(50, 160);
+      if (mode.readOnly) {
+        m.emitData("ls\r");
+        m.emitBinary("\x03");
+      }
+      expect(m.current.sent.map((r) => r.method)).toEqual(["client.attach"]);
+      m.handle.dispose();
+    }
   });
 });

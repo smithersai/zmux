@@ -139,6 +139,7 @@ export function attachXterm(
   const wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
   const authMode = options.authMode ?? "subprotocol";
   const allowReconnect = options.reconnect ?? true;
+  const canForwardResize = !options.readOnly && options.resizePolicy !== "none";
   const initialDelay = options.reconnectInitialDelayMs ?? 250;
   const maxDelay = options.reconnectMaxDelayMs ?? 10_000;
   const factor = options.reconnectFactor ?? 2;
@@ -153,9 +154,11 @@ export function attachXterm(
   let clientId = "";
   let sessionId = "";
   let attached = false;
+  let pendingResize: { rows: number; cols: number } | null = null;
   const pending = new Map<number, PendingWsRpc>();
 
   const setStatus = (next: XtermConnectionStatus, detail?: string) => {
+    if (disposed && next !== "disposed") return;
     if (status === next && detail === undefined) return;
     status = next;
     options.onStatus?.(next, detail);
@@ -193,12 +196,30 @@ export function attachXterm(
     });
   };
 
-  const buildAttachParams = (includeResume: boolean): ClientAttachParams => {
+  const sendResize = (rows: number, cols: number) => {
+    if (disposed || !attached || !reconciler.paneId) return;
+    void rpc("session.resize", { sessionId: reconciler.paneId, rows, cols }).catch((err) => {
+      if (disposed) return;
+      options.onError?.(err instanceof Error ? err : new ZmuxError(String(err)));
+    });
+  };
+
+  const buildAttachParams = (
+    includeResume: boolean,
+    fallbackSize?: { rows: number; cols: number },
+  ): ClientAttachParams => {
     const target = reconciler.paneId || options.target;
+    const size =
+      canForwardResize && pendingResize
+        ? pendingResize
+        : fallbackSize ?? {
+            rows: Math.max(1, terminal.rows || 24),
+            cols: Math.max(1, terminal.cols || 80),
+          };
     const base: ClientAttachParams = {
       paneId: target,
-      rows: Math.max(1, terminal.rows || 24),
-      cols: Math.max(1, terminal.cols || 80),
+      rows: Math.max(1, size.rows),
+      cols: Math.max(1, size.cols),
       ...(options.createIfMissing && reconciler.paneId.length === 0
         ? { createIfMissing: options.createIfMissing }
         : {}),
@@ -218,7 +239,8 @@ export function attachXterm(
     };
   };
 
-  const handleNotification = (method: string, rawParams: unknown) => {
+  const handleNotification = (ws: WebSocketLike, method: string, rawParams: unknown) => {
+    if (disposed || socket !== ws) return;
     const params = (rawParams ?? {}) as Record<string, unknown>;
     switch (method) {
       case "pane_output": {
@@ -242,6 +264,7 @@ export function attachXterm(
         if (p.client_id !== clientId) return;
         const switched = reconciler.applySwitched(p);
         terminal.reset?.();
+        if (disposed || socket !== ws) return;
         if (switched.bytes.byteLength > 0) {
           terminal.write(switched.bytes);
         }
@@ -313,28 +336,38 @@ export function attachXterm(
 
     const bufferedNotifications: Array<{ method: string; params: unknown }> = [];
     let attachComplete = false;
+    const isStale = () => disposed || socket !== ws;
 
     ws.onopen = () => {
-      if (disposed || socket !== ws) return;
+      if (isStale()) return;
       void (async () => {
         try {
+          let sentSize = {
+            rows: Math.max(1, terminal.rows || 24),
+            cols: Math.max(1, terminal.cols || 80),
+          };
+          const attachRpc = (
+            includeResume: boolean,
+            fallbackSize?: { rows: number; cols: number },
+          ) => {
+            const params = buildAttachParams(includeResume, fallbackSize);
+            sentSize = { rows: params.rows!, cols: params.cols! };
+            pendingResize = null;
+            return rpc<AttachResult>("client.attach", params as Record<string, unknown>);
+          };
+
           let result: AttachResult;
           try {
-            result = await rpc<AttachResult>(
-              "client.attach",
-              buildAttachParams(true) as Record<string, unknown>,
-            );
+            result = await attachRpc(true);
           } catch (err) {
+            if (isStale()) return;
             if (err instanceof ZmuxRpcError && err.kind === "invalid_params") {
-              result = await rpc<AttachResult>(
-                "client.attach",
-                buildAttachParams(false) as Record<string, unknown>,
-              );
+              result = await attachRpc(false, sentSize);
             } else {
               throw err;
             }
           }
-          if (disposed || socket !== ws) return;
+          if (isStale()) return;
 
           clientId = result.clientId;
           sessionId = result.sessionId;
@@ -342,27 +375,53 @@ export function attachXterm(
           attempts = 0;
 
           const { bytes, dropped } = reconciler.applyAttach(result);
-          if (dropped) options.onDropped?.(dropped);
-          if (bytes.byteLength > 0) terminal.write(bytes);
-
-          attachComplete = true;
-          for (const queued of bufferedNotifications) {
-            handleNotification(queued.method, queued.params);
+          if (dropped) {
+            options.onDropped?.(dropped);
+            if (isStale()) return;
           }
-          bufferedNotifications.length = 0;
+          if (bytes.byteLength > 0) {
+            terminal.write(bytes);
+            if (isStale()) return;
+          }
 
-          setStatus("connected");
+          while (bufferedNotifications.length > 0) {
+            if (isStale()) return;
+            const queued = bufferedNotifications.shift()!;
+            handleNotification(ws, queued.method, queued.params);
+          }
+          if (isStale()) return;
+          attachComplete = true;
+
+          if (attached) setStatus("connected");
+          if (isStale()) return;
+
+          const nextResize = pendingResize;
+          pendingResize = null;
+          if (
+            attached &&
+            canForwardResize &&
+            nextResize &&
+            reconciler.paneId &&
+            (nextResize.rows !== sentSize.rows || nextResize.cols !== sentSize.cols)
+          ) {
+            sendResize(nextResize.rows, nextResize.cols);
+          }
+          if (isStale()) return;
+
           options.onAttach?.(result);
         } catch (err) {
+          if (isStale()) return;
           const error = err instanceof Error ? err : new ZmuxError(String(err));
           options.onError?.(error);
           ws.close();
+        } finally {
+          bufferedNotifications.length = 0;
         }
       })();
     };
 
     ws.onmessage = (event) => {
-      if (disposed || socket !== ws) return;
+      if (isStale()) return;
       if (typeof event.data !== "string") return;
       let msg: Record<string, unknown>;
       try {
@@ -399,17 +458,18 @@ export function attachXterm(
         if (!attachComplete) {
           bufferedNotifications.push({ method: msg.method, params: msg.params });
         } else {
-          handleNotification(msg.method, msg.params);
+          handleNotification(ws, msg.method, msg.params);
         }
       }
     };
 
     ws.onerror = () => {
-      if (disposed || socket !== ws) return;
+      if (isStale()) return;
       options.onError?.(new ZmuxError("WebSocket transport error"));
     };
 
     ws.onclose = (ev) => {
+      bufferedNotifications.length = 0;
       if (socket === ws) {
         socket = null;
         attached = false;
@@ -423,6 +483,7 @@ export function attachXterm(
     if (disposed || options.readOnly || !attached || !reconciler.paneId) return;
     const b64 = encodeBase64(textEncoder.encode(data));
     void rpc("session.send", { sessionId: reconciler.paneId, dataBase64: b64 }).catch((err) => {
+      if (disposed) return;
       options.onError?.(err instanceof Error ? err : new ZmuxError(String(err)));
     });
   });
@@ -437,23 +498,22 @@ export function attachXterm(
       sessionId: reconciler.paneId,
       dataBase64: encodeBase64(bytes),
     }).catch((err) => {
+      if (disposed) return;
       options.onError?.(err instanceof Error ? err : new ZmuxError(String(err)));
     });
   });
 
   const resizeDisp = terminal.onResize?.(({ rows, cols }) => {
-    if (
-      disposed ||
-      options.readOnly ||
-      options.resizePolicy === "none" ||
-      !attached ||
-      !reconciler.paneId
-    ) {
+    if (disposed || !canForwardResize) return;
+    if (!Number.isFinite(rows) || !Number.isFinite(cols) || rows < 1 || cols < 1) return;
+    const nextRows = Math.floor(rows);
+    const nextCols = Math.floor(cols);
+    if (!attached || !reconciler.paneId) {
+      pendingResize = { rows: nextRows, cols: nextCols };
       return;
     }
-    void rpc("session.resize", { sessionId: reconciler.paneId, rows, cols }).catch((err) => {
-      options.onError?.(err instanceof Error ? err : new ZmuxError(String(err)));
-    });
+    pendingResize = null;
+    sendResize(nextRows, nextCols);
   });
 
   connect();
@@ -487,12 +547,15 @@ export function attachXterm(
     },
     async resize(rows: number, cols: number): Promise<void> {
       if (!reconciler.paneId) throw new ZmuxError("Not attached to a pane");
+      pendingResize = null;
       await rpc("session.resize", { sessionId: reconciler.paneId, rows, cols });
     },
     rpc,
     reconnectNow(): void {
       if (disposed) return;
       attempts = 0;
+      attached = false;
+      rejectAllPending(new ZmuxError("WebSocket reconnecting"));
       if (socket) {
         const current = socket;
         socket = null;
@@ -503,6 +566,8 @@ export function attachXterm(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      attached = false;
+      pendingResize = null;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
