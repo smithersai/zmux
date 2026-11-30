@@ -6,6 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process"
+import { realpathSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -36,9 +37,11 @@ export function renderLighthouseMarkdown(audit) {
   ]
 
   for (const cat of audit?.categories ?? []) {
-    const metrics = Array.isArray(cat.metrics) ? cat.metrics : []
-    const passing = metrics.filter((m) => typeof m.score === "number" && m.score >= 90).length
-    lines.push(`| ${bandIcon(cat.score)} ${cat.title} | **${cat.score}/100** | ${cat.band} | ${passing}/${metrics.length} |`)
+    // Uphill reports a tripwire metric with a null score. It has nothing to
+    // pass, so it does not count against the category.
+    const scored = (Array.isArray(cat.metrics) ? cat.metrics : []).filter((m) => typeof m.score === "number")
+    const passing = scored.filter((m) => m.score >= 90).length
+    lines.push(`| ${bandIcon(cat.score)} ${cat.title} | **${cat.score}/100** | ${cat.band} | ${passing}/${scored.length} |`)
   }
 
   const opps = Array.isArray(audit?.opportunities) ? audit.opportunities.slice(0, 8) : []
@@ -64,7 +67,9 @@ export function renderLighthouseMarkdown(audit) {
   return `${lines.join("\n")}\n`
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Node resolves this module's URL through symlinks but leaves argv[1] as typed,
+// so compare real paths. A mismatch here printed no report and exited 0.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const raw = execFileSync(
     process.execPath,
     [resolve(ROOT, ".smithers/views/backpressure/run.mjs"), '{"refresh":false}'],
