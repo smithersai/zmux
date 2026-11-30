@@ -14,6 +14,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..", "..");
 const zmuxdBin = path.join(repoRoot, "zig-out", "bin", "zmuxd");
 const dec = new TextDecoder();
+// Shell for the v0.5.0 pane tests. Linux /bin/sh is usually dash and macOS
+// /bin/sh is bash; set ZMUX_LIVE_TEST_SHELL=/bin/dash to run the dash path
+// on any host.
+const liveShell = process.env.ZMUX_LIVE_TEST_SHELL ?? "/bin/sh";
 
 function makeTempSocketDir(prefix: string): { dir: string; socketPath: string } {
   const suffix = crypto.randomBytes(4).toString("hex");
@@ -394,38 +398,98 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
     }
   });
 
-  test("ZmuxClient exercises live v0.5.0 VT screen, agent RPCs, layout ops, recording, and delta resume", async () => {
-    const client = await ZmuxClient.connect({ socketPath });
-    const recPath = path.join(path.dirname(socketPath), "live-v05.cast");
+  // The v0.5.0 scenario runs as four tests, one pane each, so a failure names
+  // its area and no stage inherits shell state from an earlier one.
+  //
+  // STAGE_MS bounds each stage that waits on the pane's shell (pane.exec,
+  // pane.wait, event polling). RPC_MS bounds every RPC on the client; it sits
+  // above STAGE_MS so the daemon's typed timeout result arrives first.
+  // Bun's default test deadline is 5000ms, the same as one stage, so a stage
+  // that ran out its deadline was reported as a bare test timeout with no
+  // stage named. outerMs(n) is the test deadline for n shell-bound stages plus
+  // one stuck RPC, so an inner deadline always fires first.
+  const STAGE_MS = 5000;
+  const RPC_MS = STAGE_MS + 1000;
+  const outerMs = (stages: number): number => stages * STAGE_MS + RPC_MS;
+
+  type V05Pane = { client: ZmuxClient; created: Awaited<ReturnType<ZmuxClient["createSession"]>> };
+
+  // Name the stage in any rejection. The message carries the stage label and
+  // the RPC error only, never the command text sent to the pane.
+  async function phase<T>(label: string, pending: Promise<T>): Promise<T> {
     try {
-      await client.subscribeEvents(["*"]);
+      return await pending;
+    } catch (err) {
+      throw new Error(`v0.5.0 phase "${label}" failed: ${err instanceof Error ? err.message : String(err)}`, {
+        cause: err,
+      });
+    }
+  }
+
+  async function waitForPattern(pane: V05Pane, label: string, pattern: string): Promise<void> {
+    const res = await phase(
+      label,
+      pane.client.waitPane({ paneId: pane.created.paneId, pattern, timeoutMs: STAGE_MS }),
+    );
+    if (!res.matched) {
+      throw new Error(`v0.5.0 phase "${label}": pane.wait ended with reason=${res.reason} after ${STAGE_MS}ms`);
+    }
+    expect(res.matched).toBe(true);
+    expect(res.reason).toBe("pattern");
+  }
+
+  async function withV05Pane(id: string, body: (pane: V05Pane) => Promise<void>): Promise<void> {
+    const client = await ZmuxClient.connect({ socketPath, defaultRequestTimeoutMs: RPC_MS });
+    let sessionId: string | null = null;
+    try {
+      const created = await phase(
+        "create",
+        client.createSession({
+          id,
+          command: liveShell,
+          rows: 20,
+          cols: 70,
+          env: { HOME: "/nonexistent", PS1: "$ " },
+        }),
+      );
+      sessionId = created.sessionId;
+      await body({ client, created });
+    } finally {
+      if (sessionId) await client.terminateSession(sessionId).catch(() => {});
+      client.close();
+    }
+  }
+
+  test(
+    "ZmuxClient exercises live v0.5.0 pane.exec, VT screen, capture, and title events",
+    async () => {
+      await withV05Pane("v05-exec", async ({ client, created }) => {
+      await phase("subscribe", client.subscribeEvents(["*"]));
       const titleEvents: string[] = [];
       client.on("pane_title_changed", (ev) => titleEvents.push(ev.title));
 
-      const created = await client.createSession({
-        id: "v05-live",
-        command: "/bin/sh",
-        rows: 20,
-        cols: 70,
-        env: { HOME: "/nonexistent", PS1: "$ " },
-      });
-
       // pane.exec with output capture + exitCode 0 and non-zero
-      const ex0 = await client.execPane({
-        paneId: created.paneId,
-        command: "printf '\\033]2;ts-v05-title\\007\\033]7;file://h/tmp\\007HELLO_V05_EXEC'",
-        timeoutMs: 5000,
-      });
+      const ex0 = await phase(
+        "exec-capture",
+        client.execPane({
+          paneId: created.paneId,
+          command: "printf '\\033]2;ts-v05-title\\007\\033]7;file://h/tmp\\007HELLO_V05_EXEC'",
+          timeoutMs: STAGE_MS,
+        }),
+      );
       expect(ex0.exitCode).toBe(0);
       expect(ex0.timedOut).toBe(false);
       expect(ex0.output).toContain("HELLO_V05_EXEC");
 
-      const ex7 = await client.execPane({
-        paneId: created.paneId,
-        command: "(exit 7)",
-        captureOutput: false,
-        timeoutMs: 5000,
-      });
+      const ex7 = await phase(
+        "exec-exit-code",
+        client.execPane({
+          paneId: created.paneId,
+          command: "(exit 7)",
+          captureOutput: false,
+          timeoutMs: STAGE_MS,
+        }),
+      );
       expect(ex7.exitCode).toBe(7);
 
       // session.screen + formatted session.capture
@@ -450,54 +514,90 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       });
       expect(capPlain.text).toContain("HELLO_V05_EXEC");
 
-      // pane.wait + pane.signal
+      // The title event is delivered asynchronously; wait for it, bounded.
+      const titleDeadline = Date.now() + STAGE_MS;
+      while (!titleEvents.includes("ts-v05-title") && Date.now() < titleDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(titleEvents).toContain("ts-v05-title");
+      });
+    },
+    outerMs(3),
+  );
+
+  test(
+    "ZmuxClient exercises live v0.5.0 pane.wait and pane.signal with a trapped SIGUSR1",
+    async () => {
+      await withV05Pane("v05-signal", async (pane) => {
+      const { client, created } = pane;
       // pane.wait scans the pane's raw output, which includes the terminal's
       // echo of typed input. Each token is typed split by '' so only the
       // shell's own output can match: WAIT_READY_TS then proves the trap is
       // installed before SIGUSR1 arrives. Unsplit, the echo matched first and
       // the default SIGUSR1 action killed the shell.
-      await client.send({
-        paneId: created.paneId,
-        text: "trap 'echo SIG_TRAPPED_''TS' USR1; echo WAIT_READY_''TS",
-        enter: true,
-      });
-      const w1 = await client.waitPane({
-        paneId: created.paneId,
-        pattern: "WAIT_READY_TS",
-        timeoutMs: 5000,
-      });
-      expect(w1.matched).toBe(true);
-      expect(w1.reason).toBe("pattern");
+      //
+      // The shell then blocks in the `wait` builtin. POSIX requires a trapped
+      // signal to end `wait` at once and run the trap. A shell idle at its
+      // prompt has no such rule: dash restarts the interrupted read and holds
+      // the trap until the next input line, so SIG_TRAPPED_TS never printed.
+      // The trap also ends the background sleep, which bounds the wait at 20s
+      // if the signal is never delivered.
+      await phase(
+        "trap-install",
+        client.send({
+          paneId: created.paneId,
+          text: "trap 'echo SIG_TRAPPED_''TS; kill $!' USR1; sleep 20 & echo WAIT_READY_''TS; wait",
+          enter: true,
+        }),
+      );
+      await waitForPattern(pane, "trap-ready", "WAIT_READY_TS");
 
-      const sigRes = await client.signalPane({ paneId: created.paneId, signal: "SIGUSR1" });
+      const sigRes = await phase("signal", client.signalPane({ paneId: created.paneId, signal: "SIGUSR1" }));
       expect(sigRes.ok).toBe(true);
       expect(sigRes.signal).toBe("SIGUSR1");
 
-      const w2 = await client.waitPane({
-        paneId: created.paneId,
-        pattern: "SIG_TRAPPED_TS",
-        timeoutMs: 5000,
+      await waitForPattern(pane, "trap-fired", "SIG_TRAPPED_TS");
       });
-      expect(w2.matched).toBe(true);
-      expect(w2.reason).toBe("pattern");
+    },
+    outerMs(2),
+  );
 
+  test(
+    "ZmuxClient exercises live v0.5.0 pane.record asciicast v2 start and stop",
+    async () => {
+      const recPath = path.join(path.dirname(socketPath), "live-v05.cast");
+      try {
+        await withV05Pane("v05-record", async (pane) => {
+      const { client, created } = pane;
       // pane.record start -> status -> stop (asciicast v2)
-      const recStart = await client.recordPane({
-        paneId: created.paneId,
-        action: "start",
-        path: recPath,
-      });
+      const recStart = await phase(
+        "record-start",
+        client.recordPane({
+          paneId: created.paneId,
+          action: "start",
+          path: recPath,
+        }),
+      );
       expect(recStart.recording).toBe(true);
       expect(recStart.format).toBe("asciicast-v2");
-      await client.send({ paneId: created.paneId, text: "echo CAST_''LINE", enter: true });
-      const wCast = await client.waitPane({ paneId: created.paneId, pattern: "CAST_LINE", timeoutMs: 5000 });
-      expect(wCast.matched).toBe(true);
-      expect(wCast.reason).toBe("pattern");
-      const recStop = await client.recordPane({ paneId: created.paneId, action: "stop" });
+      await phase("record-input", client.send({ paneId: created.paneId, text: "echo CAST_''LINE", enter: true }));
+      await waitForPattern(pane, "record-output", "CAST_LINE");
+      const recStop = await phase("record-stop", client.recordPane({ paneId: created.paneId, action: "stop" }));
       expect(recStop.recording).toBe(false);
       expect(recStop.bytesWritten).toBeGreaterThan(0);
       expect(fs.readFileSync(recPath, "utf8")).toContain('"version":2');
+        });
+      } finally {
+        fs.rmSync(recPath, { force: true });
+      }
+    },
+    outerMs(1),
+  );
 
+  test(
+    "ZmuxClient exercises live v0.5.0 metadata, layout ops, VT attach, and delta resume",
+    async () => {
+      await withV05Pane("v05-layout", async ({ client, created }) => {
       // pane.metadata + pane.split + pane.resizeSplit + pane.zoom + client.attach(vt, readOnly, resume) + client.setMode
       const meta = await client.setMetadata({
         paneId: created.paneId,
@@ -549,10 +649,8 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       await client.closePane(split.paneId);
       const afterWinClose = await client.closeWindow(created.windowId);
       expect(afterWinClose.sessions.find((s) => s.id === created.sessionId)).toBeUndefined();
-      expect(titleEvents).toContain("ts-v05-title");
-    } finally {
-      fs.rmSync(recPath, { force: true });
-      client.close();
-    }
-  });
+      });
+    },
+    outerMs(1),
+  );
 });
