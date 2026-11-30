@@ -139,7 +139,10 @@
         "PACKAGE.ts",
         "build.zig",
         ".agents/uphill/uphill.yaml",
-        ".agents/uphill/rules.md"
+        ".agents/uphill/rules.md",
+        ".smithers/flows/uphill/flow.ts",
+        ".smithers/scripts/hosted-uphill.sh",
+        ".smithers/scripts/render-pr-audit.mjs"
       ],
       "related": [
         "start-here",

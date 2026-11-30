@@ -183,7 +183,7 @@
       "kind": "ts",
       "path": ".smithers/flows/uphill/flow.ts",
       "capabilities": [
-        "proc:spawn:uphill *"
+        "proc:spawn:sh .smithers/scripts/hosted-uphill.sh"
       ],
       "model": null,
       "modelInvocable": true,

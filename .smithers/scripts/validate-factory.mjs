@@ -67,6 +67,13 @@ function checkFactory() {
     declaredIds.add(flow.id)
     assert(existsSync(join(ROOT, flow.path)), `factory.json references missing flow file: ${flow.path}`)
     declaredPaths.add(flow.path)
+    // factory.json is edited by hand, so a capability the flow no longer
+    // declares would keep showing in the flow catalog.
+    const flowSource = readFileSync(join(ROOT, flow.path), "utf8")
+    for (const capability of flow.capabilities ?? []) {
+      assert(flowSource.includes(JSON.stringify(capability)),
+        `factory.json flow ${flow.id} lists a capability ${flow.path} does not declare: ${capability}`)
+    }
   }
 
   for (const diskPath of discovered) {
