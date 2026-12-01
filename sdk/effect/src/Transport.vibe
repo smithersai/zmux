@@ -21,6 +21,7 @@ import {
   connectWebSocketSession,
   invokeMemoryHandler,
   publishNotification,
+  shutdownNotificationPubSub,
   type DriverRequestOptions,
   type MemoryHandler,
   type MemoryHandlerContext,
@@ -84,14 +85,24 @@ function makeUnixTransport(
   socketPath?: string,
   options?: UnixTransportOptions
 ): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
-  const pubsub = PubSub.unbounded<ZmuxNotification>()
+  const pubsub = Effect.acquireRelease(
+    () => PubSub.unbounded<ZmuxNotification>(),
+    (ps) => PubSub.shutdown(ps)
+  )
   const session = Effect.acquireRelease(
     () =>
       try(
         async (sp, opts, ps) =>
-          connectUnixSession(sp, opts, (n) => {
-            publishNotification(ps, n)
-          }),
+          connectUnixSession(
+            sp,
+            opts,
+            (n) => {
+              publishNotification(ps, n)
+            },
+            () => {
+              shutdownNotificationPubSub(ps)
+            }
+          ),
         (err) => coerceConnectError(err, socketPath),
         socketPath,
         options,
@@ -101,7 +112,6 @@ function makeUnixTransport(
       sync((sess) => {
         sess.close()
       }, s)
-      PubSub.shutdown(pubsub)
     }
   )
   return wrapWireSession(session, pubsub)
@@ -111,14 +121,24 @@ function makeWebSocketTransport(
   url: string,
   options?: WebSocketTransportOptions
 ): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
-  const pubsub = PubSub.unbounded<ZmuxNotification>()
+  const pubsub = Effect.acquireRelease(
+    () => PubSub.unbounded<ZmuxNotification>(),
+    (ps) => PubSub.shutdown(ps)
+  )
   const session = Effect.acquireRelease(
     () =>
       try(
         async (u, opts, ps) =>
-          connectWebSocketSession(u, opts, (n) => {
-            publishNotification(ps, n)
-          }),
+          connectWebSocketSession(
+            u,
+            opts,
+            (n) => {
+              publishNotification(ps, n)
+            },
+            () => {
+              shutdownNotificationPubSub(ps)
+            }
+          ),
         (err) => coerceConnectError(err, url),
         url,
         options,
@@ -128,7 +148,6 @@ function makeWebSocketTransport(
       sync((sess) => {
         sess.close()
       }, s)
-      PubSub.shutdown(pubsub)
     }
   )
   return wrapWireSession(session, pubsub)

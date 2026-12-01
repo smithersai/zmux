@@ -136,15 +136,36 @@ export function decodeBase64(encoded: string): Uint8Array {
   if (encoded.length === 0) return new Uint8Array(0)
   const clean = encoded.replace(/[\r\n\s]/g, "")
   if (clean.length === 0) return new Uint8Array(0)
+  if (clean.length % 4 === 1) {
+    throw new Error("Invalid base64 input length")
+  }
   const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0
   const outLen = Math.max(0, Math.floor((clean.length * 3) / 4) - pad)
   const out = new Uint8Array(outLen)
   let pos = 0
   for (let i = 0; i < clean.length; i += 4) {
-    const c0 = B64_LOOKUP[clean.charCodeAt(i)] ?? 0
-    const c1 = B64_LOOKUP[clean.charCodeAt(i + 1)] ?? 0
-    const c2 = clean[i + 2] === "=" ? 0 : (B64_LOOKUP[clean.charCodeAt(i + 2)] ?? 0)
-    const c3 = clean[i + 3] === "=" ? 0 : (B64_LOOKUP[clean.charCodeAt(i + 3)] ?? 0)
+    const code0 = clean.charCodeAt(i)
+    const code1 = clean.charCodeAt(i + 1)
+    const c0 = code0 < 128 ? (B64_LOOKUP[code0] ?? -1) : -1
+    const c1 = code1 < 128 ? (B64_LOOKUP[code1] ?? -1) : -1
+    const ch2 = clean[i + 2]
+    const ch3 = clean[i + 3]
+    const isLastQuad = i + 4 >= clean.length
+    const pad2 = ch2 === "=" || ch2 === undefined
+    const pad3 = ch3 === "=" || ch3 === undefined
+    if (pad2 && !pad3) {
+      throw new Error("Invalid base64 padding")
+    }
+    if ((pad2 || pad3) && !isLastQuad) {
+      throw new Error("Invalid base64 padding")
+    }
+    const code2 = ch2 !== undefined ? ch2.charCodeAt(0) : -1
+    const code3 = ch3 !== undefined ? ch3.charCodeAt(0) : -1
+    const c2 = pad2 ? 0 : code2 < 128 ? (B64_LOOKUP[code2] ?? -1) : -1
+    const c3 = pad3 ? 0 : code3 < 128 ? (B64_LOOKUP[code3] ?? -1) : -1
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      throw new Error("Invalid base64 character")
+    }
     const triplet = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
     if (pos < outLen) out[pos++] = (triplet >>> 16) & 0xff
     if (pos < outLen) out[pos++] = (triplet >>> 8) & 0xff

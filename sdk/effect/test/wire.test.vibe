@@ -35,6 +35,14 @@ describe("wire framing & codecs", () => {
         const decoded = decodeBase64(encoded)
         expect(decodeUtf8(decoded)).toBe(s)
       }
+
+      // Invalid characters, non-ASCII, bad padding, and truncated lengths must throw
+      // rather than silently bitwise-ORing -1 into output bytes.
+      expect(() => decodeBase64("!!!!")).toThrow()
+      expect(() => decodeBase64("ab!d")).toThrow()
+      expect(() => decodeBase64("a")).toThrow()
+      expect(() => decodeBase64("=AAA")).toThrow()
+      expect(() => decodeBase64("AA=A")).toThrow()
     })
   }
 

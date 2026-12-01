@@ -6,7 +6,7 @@
  * or non-UNIX runtimes never touches Node built-ins.
  */
 
-import type * as Effect from "effect/Effect"
+import * as Effect from "effect/Effect"
 import * as PubSub from "effect/PubSub"
 import type net from "node:net"
 import {
@@ -107,6 +107,7 @@ export class RpcWireSession {
   readonly defaultRequestTimeoutMs: number
   private readonly pending = new Map<number, PendingEntry>()
   private readonly onNotification: (n: ZmuxNotification) => void
+  private readonly onCloseCallback: (() => void) | undefined
   private readonly writeLine: (line: string) => Promise<void>
   private readonly closeUnderlying: () => void
   private nextId = 1
@@ -116,14 +117,20 @@ export class RpcWireSession {
     readonly endpoint: string
     readonly defaultRequestTimeoutMs: number
     readonly onNotification: (n: ZmuxNotification) => void
+    readonly onClose?: () => void
     readonly writeLine: (line: string) => Promise<void>
     readonly closeUnderlying: () => void
   }) {
     this.endpoint = opts.endpoint
     this.defaultRequestTimeoutMs = opts.defaultRequestTimeoutMs
     this.onNotification = opts.onNotification
+    this.onCloseCallback = opts.onClose
     this.writeLine = opts.writeLine
     this.closeUnderlying = opts.closeUnderlying
+  }
+
+  get isClosed(): boolean {
+    return this.closed
   }
 
   request(
@@ -230,9 +237,11 @@ export class RpcWireSession {
   }
 
   handleProtocolError(err: ZmuxProtocolError): void {
+    const wasClosed = this.closed
     this.closed = true
     this.failAllPending(err)
     this.closeUnderlying()
+    if (!wasClosed) this.onCloseCallback?.()
   }
 
   handleClosed(reason?: string, cause?: unknown): void {
@@ -245,6 +254,7 @@ export class RpcWireSession {
         ...(cause !== undefined ? { cause } : {})
       })
     )
+    this.onCloseCallback?.()
   }
 
   close(): void {
@@ -257,6 +267,7 @@ export class RpcWireSession {
       })
     )
     this.closeUnderlying()
+    this.onCloseCallback?.()
   }
 
   private failAllPending(err: ZmuxTransportError): void {
@@ -299,7 +310,8 @@ async function loadZmuxSdk(): Promise<DynamicZmuxSdk | null> {
 export async function connectUnixSession(
   socketPathInput: string | undefined,
   options: UnixDriverOptions | undefined,
-  onNotification: (n: ZmuxNotification) => void
+  onNotification: (n: ZmuxNotification) => void,
+  onClose?: () => void
 ): Promise<RpcWireSession> {
   const netMod = await import("node:net")
   const zmuxSdk = await loadZmuxSdk()
@@ -409,6 +421,7 @@ export async function connectUnixSession(
     endpoint: resolvedPath,
     defaultRequestTimeoutMs,
     onNotification,
+    ...(onClose !== undefined ? { onClose } : {}),
     writeLine: (line) =>
       new Promise<void>((resolve, reject) => {
         socket.write(`${line}\n`, (err) => {
@@ -478,7 +491,8 @@ function decodeWebSocketData(data: unknown): Promise<Uint8Array> {
 export async function connectWebSocketSession(
   rawUrl: string,
   options: WebSocketDriverOptions | undefined,
-  onNotification: (n: ZmuxNotification) => void
+  onNotification: (n: ZmuxNotification) => void,
+  onClose?: () => void
 ): Promise<RpcWireSession> {
   const connectTimeoutMs = options?.connectTimeoutMs ?? 5_000
   const defaultRequestTimeoutMs = options?.defaultRequestTimeoutMs ?? 15_000
@@ -534,6 +548,7 @@ export async function connectWebSocketSession(
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
+      cleanup()
       try {
         ws.close(1000, "connect timeout")
       } catch {
@@ -607,10 +622,20 @@ export async function connectWebSocketSession(
     ws.addEventListener("close", onClose)
   })
 
+  let listenersAttached = false
+  const detachListeners = () => {
+    if (!listenersAttached) return
+    listenersAttached = false
+    ws.removeEventListener("message", onMessage)
+    ws.removeEventListener("error", onError)
+    ws.removeEventListener("close", onWsClose)
+  }
+
   const session = new RpcWireSession({
     endpoint: rawUrl,
     defaultRequestTimeoutMs,
     onNotification,
+    ...(onClose !== undefined ? { onClose } : {}),
     writeLine: (line) =>
       new Promise<void>((resolve, reject) => {
         try {
@@ -621,6 +646,7 @@ export async function connectWebSocketSession(
         }
       }),
     closeUnderlying: () => {
+      detachListeners()
       try {
         if (ws.readyState === 0 || ws.readyState === 1) {
           ws.close(1000, "client closed")
@@ -631,36 +657,60 @@ export async function connectWebSocketSession(
     }
   })
 
+  // Serialize async WebSocket payload decoding (e.g. Blob.arrayBuffer) so frames
+  // are always processed in arrival order and decode failures never become
+  // unhandled promise rejections.
+  let messageChain: Promise<void> = Promise.resolve()
+
+  const processDecodedBytes = (bytes: Uint8Array) => {
+    if (session.isClosed) return
+    if (bytes.byteLength > maxFrameBytes) {
+      session.handleProtocolError(
+        new ZmuxProtocolError({
+          message: `WebSocket frame exceeds limit (${bytes.byteLength} > ${maxFrameBytes} bytes)`,
+          detail: "frame_too_large"
+        })
+      )
+      return
+    }
+    const text = decodeUtf8(bytes)
+    const lines = text.split(/\r?\n/)
+    for (const rawLine of lines) {
+      if (session.isClosed) return
+      const trimmed = rawLine.trim()
+      if (trimmed.length === 0) continue
+      session.handleLine(trimmed)
+    }
+  }
+
   const onMessage = (ev: unknown) => {
+    if (session.isClosed) return
     const data =
       ev !== null && typeof ev === "object" && "data" in ev
         ? (ev as { data: unknown }).data
         : ev
-    void decodeWebSocketData(data).then((bytes) => {
-      if (bytes.byteLength > maxFrameBytes) {
+    messageChain = messageChain
+      .then(() => decodeWebSocketData(data))
+      .then(processDecodedBytes)
+      .catch((err: unknown) => {
+        if (session.isClosed) return
         session.handleProtocolError(
           new ZmuxProtocolError({
-            message: `WebSocket frame exceeds limit (${bytes.byteLength} > ${maxFrameBytes} bytes)`,
-            detail: "frame_too_large"
+            message: `WebSocket frame decode error: ${err instanceof Error ? err.message : String(err)}`,
+            detail: "framing_error",
+            cause: err
           })
         )
-        return
-      }
-      const text = decodeUtf8(bytes)
-      const lines = text.split(/\r?\n/)
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim()
-        if (trimmed.length === 0) continue
-        session.handleLine(trimmed)
-      }
-    })
+      })
   }
 
   const onError = (ev: unknown) => {
+    detachListeners()
     session.handleClosed(`WebSocket error on ${rawUrl}`, ev)
   }
 
-  const onClose = (ev: unknown) => {
+  const onWsClose = (ev: unknown) => {
+    detachListeners()
     const code =
       ev !== null &&
       typeof ev === "object" &&
@@ -675,7 +725,8 @@ export async function connectWebSocketSession(
 
   ws.addEventListener("message", onMessage)
   ws.addEventListener("error", onError)
-  ws.addEventListener("close", onClose)
+  ws.addEventListener("close", onWsClose)
+  listenersAttached = true
 
   return session
 }
@@ -752,4 +803,8 @@ export function publishNotification(
   notification: ZmuxNotification
 ): boolean {
   return PubSub.publishUnsafe(pubsub, notification)
+}
+
+export function shutdownNotificationPubSub(pubsub: PubSub.PubSub<ZmuxNotification>): void {
+  Effect.runFork(PubSub.shutdown(pubsub))
 }

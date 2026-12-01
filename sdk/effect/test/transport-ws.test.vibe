@@ -262,4 +262,122 @@ describe("ZmuxTransport.webSocket", () => {
       }
     }
   }
+
+  it.live("preserves WebSocket frame order across slow async Blob frames and handles Blob read errors") {
+    const { factory } = sync(() =>
+      createAutoRespondingWebSocketFactory((msg, sock) => {
+        if (msg.method === "daemon.ping") {
+          const slowBlob = new Blob([
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "pane_activity",
+              params: { pane_id: "first-blob", last_activity_ms: 1, generation: 1 }
+            })
+          ])
+          const origArrayBuffer = slowBlob.arrayBuffer.bind(slowBlob)
+          slowBlob.arrayBuffer = () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              setTimeout(() => {
+                void origArrayBuffer().then(resolve)
+              }, 25)
+            })
+
+          sock.emitMessage(slowBlob)
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "pane_activity",
+              params: { pane_id: "second-text", last_activity_ms: 2, generation: 1 }
+            })
+          )
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                version: "0.5.0",
+                pid: 1,
+                socketPath: "/tmp/s.sock",
+                sessions: 0,
+                panes: 0,
+                livePanes: 0,
+                connections: 1,
+                droppedEvents: 0,
+                rejectedConnections: 0
+              }
+            })
+          )
+        } else if (msg.method === "session.list") {
+          const brokenBlob = new Blob(["{}"])
+          brokenBlob.arrayBuffer = () => Promise.reject(new Error("blob read failed"))
+          sock.emitMessage(brokenBlob)
+        }
+      })
+    )
+
+    const layer = ZmuxClient.webSocket("ws://127.0.0.1:7681/ws", {
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const client = ZmuxClient()
+      const eventsFiber = fork Stream.runCollect(Stream.take(client.events, 2))
+      yieldNow()
+
+      const ping = ZmuxClient.ping()
+      expect(ping.version).toBe("0.5.0")
+
+      const collected = join eventsFiber
+      const paneIds = collected.map((ev) => (ev.method === "pane_activity" ? ev.params.pane_id : ""))
+      expect(paneIds).toEqual(["first-blob", "second-text"])
+
+      const failed = exit(ZmuxClient.listSessions())
+      expect(Exit.isFailure(failed)).toBe(true)
+      if (failed is Exit.Failure(let cause)) {
+        expect(Cause.squash(cause) instanceof ZmuxProtocolError).toBe(true)
+      }
+    }
+  }
+
+  it.live("terminates notification streams cleanly when the WebSocket unexpectedly closes") {
+    const { factory, sockets } = sync(() =>
+      createAutoRespondingWebSocketFactory((msg, sock) => {
+        if (msg.method === "daemon.ping") {
+          sock.emitMessage(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                version: "0.5.0",
+                pid: 1,
+                socketPath: "/tmp/s.sock",
+                sessions: 0,
+                panes: 0,
+                livePanes: 0,
+                connections: 1,
+                droppedEvents: 0,
+                rejectedConnections: 0
+              }
+            })
+          )
+          setTimeout(() => sock.emitClose(1006, "abnormal"), 15)
+        }
+      })
+    )
+
+    const layer = ZmuxClient.webSocket("ws://127.0.0.1:7681/ws", {
+      webSocketFactory: factory
+    })
+
+    provide layer {
+      const client = ZmuxClient()
+      const eventsFiber = fork Stream.runCollect(client.events)
+      yieldNow()
+
+      ZmuxClient.ping()
+      const events = join eventsFiber
+      expect(events).toEqual([])
+      expect(sockets.length).toBe(1)
+    }
+  }
 })
