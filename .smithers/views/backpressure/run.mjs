@@ -211,9 +211,10 @@ function readUphillReport(allowRefresh) {
 function deriveOpportunities(categories) {
   const derived = []
   for (const cat of categories) {
-    const metricCount = Math.max((cat.metrics ?? []).length, 1)
+    const scoredCount = (cat.metrics ?? []).filter((m) => Number.isFinite(m.score)).length
+    const metricCount = Math.max(scoredCount, 1)
     for (const m of cat.metrics ?? []) {
-      if (typeof m.score !== "number" || m.score >= 100) continue
+      if (!Number.isFinite(m.score) || m.score >= 100) continue
       const gain = Math.max(1, Math.round((100 - m.score) / metricCount))
       const failingItems = (m.items ?? []).filter((it) => {
         if (typeof it.value === "string") return it.value !== "pass"

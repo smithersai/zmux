@@ -146,3 +146,45 @@ test("the report command prints the audit when the checkout is reached through a
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("renderLighthouseMarkdown excludes non-finite scores from scored metrics", () => {
+  const md = renderLighthouseMarkdown({
+    overallScore: Number.NaN,
+    categories: [
+      {
+        title: "Footprint",
+        score: 94,
+        band: "good",
+        metrics: [{ score: 95 }, { score: Number.NaN }, { score: Number.POSITIVE_INFINITY }, { score: null }]
+      }
+    ],
+    opportunities: []
+  })
+  assert.ok(md.includes("⚪)"), md)
+  assert.ok(md.includes("| 🟢 Footprint | **94/100** | good | 1/1 |"), md)
+})
+
+test("importing render-pr-audit.mjs handles missing or looping argv[1] paths without throwing", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "zmux-audit-loop-")))
+  const loopA = join(root, "loop-a")
+  const loopB = join(root, "loop-b")
+  symlinkSync(loopB, loopA)
+  symlinkSync(loopA, loopB)
+  const modUrl = new URL("./render-pr-audit.mjs", import.meta.url).href
+  try {
+    for (const fakeArgv1 of [join(root, "does-not-exist.mjs"), loopA]) {
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `process.argv[1] = ${JSON.stringify(fakeArgv1)}; const m = await import(${JSON.stringify(modUrl)}); process.stdout.write(typeof m.renderLighthouseMarkdown);`
+        ],
+        { encoding: "utf8" }
+      )
+      assert.equal(out, "function")
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

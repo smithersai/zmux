@@ -13,10 +13,19 @@ import { fileURLToPath } from "node:url"
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
 
 function bandIcon(score) {
-  if (typeof score !== "number") return "⚪"
+  if (!Number.isFinite(score)) return "⚪"
   if (score >= 90) return "🟢"
   if (score >= 50) return "🟠"
   return "🔴"
+}
+
+function safeRealpath(targetPath) {
+  if (!targetPath) return null
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    return null
+  }
 }
 
 export function renderLighthouseMarkdown(audit) {
@@ -39,7 +48,7 @@ export function renderLighthouseMarkdown(audit) {
   for (const cat of audit?.categories ?? []) {
     // Uphill reports a tripwire metric with a null score. It has nothing to
     // pass, so it does not count against the category.
-    const scored = (Array.isArray(cat.metrics) ? cat.metrics : []).filter((m) => typeof m.score === "number")
+    const scored = (Array.isArray(cat.metrics) ? cat.metrics : []).filter((m) => Number.isFinite(m?.score))
     const passing = scored.filter((m) => m.score >= 90).length
     lines.push(`| ${bandIcon(cat.score)} ${cat.title} | **${cat.score}/100** | ${cat.band} | ${passing}/${scored.length} |`)
   }
@@ -67,9 +76,12 @@ export function renderLighthouseMarkdown(audit) {
   return `${lines.join("\n")}\n`
 }
 
-// Node resolves this module's URL through symlinks but leaves argv[1] as typed,
-// so compare real paths. A mismatch here printed no report and exited 0.
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves this module's URL through symlinks (unless --preserve-symlinks-main
+// is set) while leaving argv[1] as typed, so compare real paths safely without
+// throwing if argv[1] is absent, virtual, or a symlink loop.
+const invokedPath = safeRealpath(process.argv[1])
+const modulePath = safeRealpath(fileURLToPath(import.meta.url))
+if (invokedPath !== null && invokedPath === modulePath) {
   const raw = execFileSync(
     process.execPath,
     [resolve(ROOT, ".smithers/views/backpressure/run.mjs"), '{"refresh":false}'],
