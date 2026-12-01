@@ -1,4 +1,5 @@
 import { Smithers as S } from "@smthrs/targets"
+import { Package as factory } from "./.smithers/PACKAGE.ts"
 
 // mise.toml pins Zig 0.17.1 (build.zig.zon minimum_zig_version). `mise install`
 // puts it on PATH; set ZIG to an absolute zig when PATH carries another one,
@@ -501,14 +502,8 @@ const docsSite = S.Shell.Build({
     S.file("CONTRIBUTING.md"),
     S.file("AGENTS.md"),
     S.file(".agents/uphill/rules.md"),
-    S.file(".smithers/coding-project.json"),
-    S.file(".smithers/home.json"),
-    S.file(".smithers/trust-policy.json"),
-    S.file(".smithers/views/backpressure/run.mjs"),
-    S.file(".smithers/views/backpressure/index.html"),
-    S.file(".smithers/playground/index.html"),
     S.file("bench/baseline.json"),
-    S.glob(".smithers/wiki/**")
+    factory.docsSiteSources
   ],
   outDirs: ["dist/site"],
   timeout: "2m"

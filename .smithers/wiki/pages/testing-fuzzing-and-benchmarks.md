@@ -33,3 +33,15 @@ Every quality gate in `zmux` is declared as a cacheable target in `PACKAGE.ts` o
   4. **Testing** (subsystem unit test density >= 20, 100% fuzz harness parity, 100% benchmark suite parity)
   5. **Documentation** (100% top-level `pub` `///` doc coverage, valid Markdown links, core root docs)
   6. **Factory and Trust** (shared `build.smithers.sh` object store, untrusted PR cache isolation, protected paths, personalized UI, wiki and `llms.txt`, auto releases, and one-time sandbox auth)
+
+## Where to read an audit
+
+| You ran | Open |
+| --- | --- |
+| `uphill --compact` | `.uphill/report.html` in a browser. Uphill also writes `.uphill/report.md` and `.uphill/report.json` beside it. |
+| `node .smithers/scripts/render-pr-audit.mjs` | The terminal. The command prints the six-category Markdown summary and writes no file. Redirect it to keep a copy. |
+| A completed Smithers `uphill` job | The output of its one step, `uphill-audit`. The step runs `.smithers/scripts/hosted-uphill.sh`, which ends by printing the same Markdown summary. |
+
+- The flow result holds only the outcome and exit code of each step. The scores are in the step output, and `.uphill/` stays on the job machine.
+- The Passing Metrics column counts scored metrics only. A tripwire such as `zig-dependencies` has no score and is left out.
+- The summary reads `.uphill/report.json`. When that file is missing, the command runs `uphill --compact` if it finds Uphill, and otherwise shows the Factory and Trust category alone.

@@ -15,6 +15,13 @@ uphill --compact
 
 Use Jujutsu (`jj`) for all version-control operations (`jj status`, `jj diff`, `jj describe`, `jj bookmark`).
 
+Install the factory CLI and its declaration dependencies before running local Smithers checks.
+
+```sh
+npm ci --prefix .smithers --ignore-scripts
+export PATH="$PWD/.smithers/node_modules/.bin:$PATH"
+```
+
 ## Connect your agent over Smithers Cloud MCP
 
 All agents working on `zmux` should interact through the authenticated Cloud MCP server so issues, TODOs, pull requests, artifacts, and stacked changesets stay synchronized across Smithers Cloud and GitHub:

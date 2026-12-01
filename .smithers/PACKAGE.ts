@@ -3,7 +3,19 @@ import { Smithers as S } from "@smthrs/targets"
 const node = S.Host.bin("node")
 
 const factorySources = S.Filegroup({
-  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**"] })]
+  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**", "node_modules/**"] })]
+})
+
+const docsSiteSources = S.Filegroup({
+  srcs: [
+    S.file("coding-project.json"),
+    S.file("home.json"),
+    S.file("trust-policy.json"),
+    S.file("views/backpressure/run.mjs"),
+    S.file("views/backpressure/index.html"),
+    S.file("playground/index.html"),
+    S.glob("wiki/**")
+  ]
 })
 
 const validatorInputs = [
@@ -34,6 +46,20 @@ const factoryCheck = S.Shell.Test({
   bin: node,
   args: [".smithers/scripts/validate-factory.mjs", "--factory"],
   data: validatorInputs,
+  timeout: "1m"
+})
+
+const manualUphillCheck = S.Shell.Test({
+  bin: node,
+  args: ["--test", ".smithers/scripts/manual-uphill.test.mjs"],
+  data: [
+    S.file("scripts/manual-uphill.test.mjs"),
+    S.file("FACTORY.ts"),
+    S.file("factory.json"),
+    S.file("flows/uphill/flow.ts"),
+    S.file("package.json"),
+    S.file("package-lock.json")
+  ],
   timeout: "1m"
 })
 
@@ -111,7 +137,9 @@ export const Package = S.Package({
   defaultVisibility: "public",
   targets: {
     "factory-sources": factorySources,
+    docsSiteSources,
     "factory-check": factoryCheck,
+    "manual-uphill-check": manualUphillCheck,
     "home-check": homeCheck,
     "trust-policy-check": trustPolicyCheck,
     "wiki-check": wikiCheck,
