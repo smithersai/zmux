@@ -56,7 +56,7 @@ pub fn renderPlainText(term: *const Terminal, allocator: Allocator, opts: Screen
 
 /// Render a self-contained ANSI/DEC restore byte stream capturing screen contents,
 /// compact delta-encoded SGR styles, DEC/ANSI modes, alt screen, cursor, title, and CWD.
-pub fn renderAnsiRestore(term: *const Terminal, allocator: Allocator) ![]u8 {
+pub fn renderAnsiRestore(term: *const Terminal, allocator: Allocator) Allocator.Error![]u8 {
     return renderAnsiRestoreWithScrollback(term, allocator, default_restore_scrollback);
 }
 
@@ -66,11 +66,18 @@ pub fn renderAnsiRestoreWithScrollback(
     term: *const Terminal,
     allocator: Allocator,
     max_scrollback_tail: usize,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    const w = &out.writer;
+    writeAnsiRestoreWithScrollback(term, &out.writer, max_scrollback_tail) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
 
+fn writeAnsiRestoreWithScrollback(
+    term: *const Terminal,
+    w: *std.Io.Writer,
+    max_scrollback_tail: usize,
+) !void {
     // Baseline reset, hide cursor and disable autowrap/origin/insert while painting.
     try w.writeAll("\x1b[0m\x1b[?25l\x1b[?6l\x1b[?7l\x1b[4l\x1b[20l");
     try writeOscRestore(term, w);
@@ -100,7 +107,6 @@ pub fn renderAnsiRestoreWithScrollback(
     }
 
     try writePostPaintState(term, w, &cur_style);
-    return out.toOwnedSlice();
 }
 
 /// Stream a valid JSON snapshot of the terminal state to `writer`.
@@ -503,4 +509,19 @@ test "writeScreenJson emits valid parseable JSON with metadata, lines, and optio
     try std.testing.expectEqualStrings("hello \"w\"", obj.get("text").?.string);
     try std.testing.expectEqual(@as(usize, 3), obj.get("lines").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 3), obj.get("cells").?.array.items.len);
+}
+
+test "renderAnsiRestore and renderPlainText report OutOfMemory cleanly on allocation failure" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 4, .cols = 16 });
+    defer term.deinit();
+    term.feed("\x1b]2;oom-test\x1b\\\x1b[31;44mhello 世界\r\nline2\r\nline3\r\nline4\r\nline5");
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator, t: *const Terminal) !void {
+            const restore = try renderAnsiRestore(t, alloc);
+            alloc.free(restore);
+            const plain = try renderPlainText(t, alloc, .{ .include_scrollback = 4 });
+            alloc.free(plain);
+        }
+    }.run, .{&term});
 }

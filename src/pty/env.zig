@@ -324,9 +324,14 @@ test "env merge of many distinct keys is not quadratic" {
 
     // A suffix scan per key is 8e8 key comparisons per list here (well over
     // ten seconds in a debug build); the indexed merge takes milliseconds.
+    // Back the merge with an arena over `std.testing.allocator` so 40k debug
+    // stack-trace captures do not dominate the wall-clock complexity check.
+    var merge_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer merge_arena_state.deinit();
+    const merge_alloc = merge_arena_state.allocator();
     const started = sys.monotonicMs();
-    var env = try buildEnv(allocator, base_entries.ptr, supplied, .merge);
-    defer env.deinit(allocator);
+    var env = try buildEnv(merge_alloc, base_entries.ptr, supplied, .merge);
+    defer env.deinit(merge_alloc);
     try std.testing.expect(sys.monotonicMs() - started < 5000);
     try std.testing.expectEqual(@as(usize, 2 * count + 1), env.entries().len);
 }

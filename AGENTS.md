@@ -1,6 +1,6 @@
 # AGENTS.md: zmux Agent & Factory Guide
 
-Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write` rewrites from each metric's description: @/Users/williamcory/zmux/.agents/uphill/rules.md
+Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write` rewrites from each metric's description: @.agents/uphill/rules.md
 
 ## Public Smithers Cloud Factory
 

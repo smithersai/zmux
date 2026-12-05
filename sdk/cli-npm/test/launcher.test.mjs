@@ -28,11 +28,11 @@ async function withStaticServer(rootDir, fn) {
     requests.push(reqPath);
     const fullPath = path.join(rootDir, path.posix.basename(reqPath));
     if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-      res.writeHead(404);
+      res.writeHead(404, { Connection: "close" });
       res.end("not found");
       return;
     }
-    res.writeHead(200);
+    res.writeHead(200, { Connection: "close" });
     fs.createReadStream(fullPath).pipe(res);
   });
 
@@ -42,6 +42,7 @@ async function withStaticServer(rootDir, fn) {
   try {
     return await fn({ baseUrl, requests });
   } finally {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }
@@ -245,6 +246,21 @@ test("runCli and spawnBinary propagate exit codes and forward signals cleanly", 
       env: { ...process.env, ZMUX_BIN: sigBin },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    launcherProc.stderr.resume();
+    const closePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        launcherProc.kill("SIGKILL");
+        reject(new Error("timed out waiting for launcherProc to exit after SIGTERM"));
+      }, 10000);
+      launcherProc.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      launcherProc.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
 
     await new Promise((resolve, reject) => {
       const timer = setTimeout(
@@ -259,16 +275,14 @@ test("runCli and spawnBinary propagate exit codes and forward signals cleanly", 
           resolve();
         }
       });
-      launcherProc.on("error", (err) => {
+      launcherProc.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
     });
 
     launcherProc.kill("SIGTERM");
-    const closeCode = await new Promise((resolve) =>
-      launcherProc.on("close", (code) => resolve(code)),
-    );
+    const closeCode = await closePromise;
     assert.equal(closeCode, 0);
     assert.equal(fs.readFileSync(markerFile, "utf8").trim(), "got-term");
 
