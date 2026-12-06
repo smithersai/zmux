@@ -356,20 +356,29 @@ Requests with no `id` are notifications and receive no response. Request IDs may
 
 Minimum macOS deployment target is 14.0.
 
-## Development, fuzzing, and benchmarks
+## Development, verification, fuzzing, and benchmarks
 
 ```sh
 zig build -Doptimize=ReleaseSafe   # build zmux, zmuxd, zmux-connect, libzmux.a
 zig build test --summary all       # unit + integration + 49 fuzz corpus + C99 smoke tests
 zig build fuzz -Doptimize=ReleaseSafe --fuzz=25K
-zig build bench-check              # compile all 17 benchmark suites (114 benchmarks)
+zig build bench                    # run all 17 benchmark suites (114 benchmarks)
+zig build bench-check              # compile-check all 17 benchmark suites
+lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axioms)
 ```
+
+### Verification pillars
+
+- **Formal verification ([`formal/ZmuxFormal.lean`](formal/ZmuxFormal.lean)):** Lean 4.32.0 machine-checked proofs (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) covering `ScrollbackBuffer` ring-buffer monotonic `startOffset`/`endOffset` & eviction bounds across arbitrary wraps, pane respawn generation strict monotonicity & respawn event gating, and `mux.Manager` session/pane attach-detach referential integrity (zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence).
+- **Coverage-guided fuzzing (`fuzzCoverage` / `zig build fuzz`):** Dedicated fuzz harnesses across every core Zig module under `test/fuzz/`, executed as cached bounded coverage-guided runs via `smthrs test //:fuzzCoverage` (plus live PTY/UNIX-socket chaos fuzzing via `//:fuzzLive` and `zig build fuzz --fuzz=25K`).
+- **Benchmarks (`zig build bench` / `smthrs run //:bench`):** 17 per-module benchmark suites (114 benchmarks) under `bench/` comparing against `bench/baseline.json` with reproducible warmup and latency reporting.
 
 Every subsystem declares its exact Zig dependency closure in [`PACKAGE.ts`](PACKAGE.ts) and runs through Smithers Cloud ([smithers.sh/smithersai/zmux](https://smithers.sh/smithersai/zmux)) with shared read-only caching at `https://build.smithers.sh` and continuous Uphill Lighthouse backpressure audits:
 
 ```sh
 mise install && export ZIG="$(mise which zig)"
 smthrs ci '//...'
+smthrs test //:fuzzCoverage
 smthrs run //:bench
 uphill --compact
 smthrs test '//.smithers/...'
