@@ -8,7 +8,7 @@ const fuzzCoverageJob = CiJob.make("fuzz-coverage", {
     {
       name: "zig-fuzz-coverage",
       run: "if command -v smthrs >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then smthrs test //:fuzzCoverage; elif command -v zig >/dev/null 2>&1; then zig build fuzz -Doptimize=ReleaseSafe; else echo 'zig not installed on runner; skipping fuzzCoverage'; fi",
-      timeoutSeconds: 1800
+      timeoutSeconds: 600
     }
   ]
 })
