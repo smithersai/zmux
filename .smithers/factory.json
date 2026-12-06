@@ -228,6 +228,34 @@
         "tokens": 16000,
         "milliseconds": 60000
       }
+    },
+    {
+      "id": "gardening",
+      "description": "Daily zmux gardening: verify prompt, validate-factory, OpenRPC spec, Zig format and suites, and Uphill backpressure audit.",
+      "summary": "Daily zmux gardening: verify prompt, validate-factory, OpenRPC spec, Zig format and suites, and Uphill audit.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
+    },
+    {
+      "id": "nightly-fuzz",
+      "description": "Nightly zmux verification: Zig fuzzCoverage, CLI packaging tests, OpenRPC validation, validate-factory, and Uphill metrics.",
+      "summary": "Nightly zmux Zig fuzzCoverage, packaging tests, OpenRPC validation, validate-factory, and Uphill audit.",
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/nightly-fuzz.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
     }
   ],
   "on": [
@@ -314,6 +342,34 @@
         "on": "manual",
         "flow": "uphill",
         "title": "Run Uphill audit"
+      },
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "title": "Daily repository gardening",
+        "cron": "30 8 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "nightly-fuzz",
+        "title": "Nightly Zig fuzz coverage, packaging, and Uphill audit",
+        "cron": "30 2 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "nightly-fuzz",
+        "title": "Run nightly Zig fuzz coverage, packaging, and Uphill audit"
       }
     ]
   }

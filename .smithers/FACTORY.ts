@@ -7,6 +7,8 @@
 import { Smithers as S } from "@smthrs/targets"
 import { On, Trigger } from "@smthrs/triggers"
 import Uphill from "./flows/uphill/flow.ts"
+import Gardening from "./workflows/gardening.ts"
+import NightlyFuzz from "./workflows/nightly-fuzz.ts"
 
 export const review = S.Flow({
   flow: "checks/review",
@@ -68,8 +70,42 @@ export const sandboxAuth = S.Flow({
   summary: "Print one-time-use attenuated OAuth PKCE and read-only cache auth bundles for zmux sandboxes and MCP agents."
 })
 
+export const gardening = S.Flow({
+  flow: "gardening",
+  featured: true,
+  summary: "Daily zmux gardening: verify prompt, validate-factory, OpenRPC spec, Zig format and suites, and Uphill audit."
+})
+
+export const nightlyFuzz = S.Flow({
+  flow: "nightly-fuzz",
+  featured: false,
+  summary: "Nightly zmux Zig fuzzCoverage, packaging tests, OpenRPC validation, validate-factory, and Uphill audit."
+})
+
 export const factory = S.Factory({
-  triggers: { uphill: Trigger.bind({ flow: Uphill, on: On.manual(), title: "Run Uphill audit" }) },
+  triggers: {
+    uphill: Trigger.bind({ flow: Uphill, on: On.manual(), title: "Run Uphill audit" }),
+    "gardening-cron": Trigger.bind({
+      flow: Gardening,
+      on: On.cron("30 8 * * *", { timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }),
+      title: "Daily repository gardening"
+    }),
+    "gardening-manual": Trigger.bind({
+      flow: Gardening,
+      on: On.manual(),
+      title: "Run daily repository gardening"
+    }),
+    "nightly-fuzz-cron": Trigger.bind({
+      flow: NightlyFuzz,
+      on: On.cron("30 2 * * *", { timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }),
+      title: "Nightly Zig fuzz coverage, packaging, and Uphill audit"
+    }),
+    "nightly-fuzz-manual": Trigger.bind({
+      flow: NightlyFuzz,
+      on: On.manual(),
+      title: "Run nightly Zig fuzz coverage, packaging, and Uphill audit"
+    })
+  },
   summary: "zmux: public Smithers Cloud Zig factory with shared object store, Lighthouse backpressure audits, wiki, and auto releases.",
   flows: [
     review,
@@ -81,7 +117,9 @@ export const factory = S.Factory({
     protocolPlayground,
     uphill,
     wikiRefresh,
-    sandboxAuth
+    sandboxAuth,
+    gardening,
+    nightlyFuzz
   ],
   on: {
     "issue.labeled:todo": {

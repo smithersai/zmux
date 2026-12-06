@@ -27,6 +27,8 @@ const validatorInputs = [
   S.file("//.smithers/trust-policy.json"),
   S.file("//.smithers/coding-project.json"),
   S.glob("//.smithers/flows/**"),
+  S.glob("//.smithers/workflows/**"),
+  S.glob("//.smithers/prompts/**"),
   S.glob("//.smithers/wiki/**"),
   S.glob("//.smithers/views/**"),
   S.glob("//.smithers/playground/**"),
@@ -57,6 +59,8 @@ const manualUphillCheck = S.Shell.Test({
     S.file("FACTORY.ts"),
     S.file("factory.json"),
     S.file("flows/uphill/flow.ts"),
+    S.file("workflows/gardening.ts"),
+    S.file("workflows/nightly-fuzz.ts"),
     S.file("package.json"),
     S.file("package-lock.json")
   ],
