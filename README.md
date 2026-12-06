@@ -16,6 +16,84 @@ A headless, zero-dependency PTY session multiplexer and terminal intelligence da
 └────────────────────────────┘                                     └─────────────────────────────┘
 ```
 
+## Use zmux Purely as an AI Agent Skill or MCP
+
+Adopt `zmux` standalone for any coding agent with zero runtime dependencies. Use it purely as an Agent Skill over the `zmux` CLI, purely as a native stdio MCP server (`zmux mcp`), or combine both for full TUI driving and recovery playbooks. See [`docs/agents.md`](docs/agents.md) for the complete architecture diagram and setup guide, and [`SKILL.md`](SKILL.md) (mirrored at [`skills/zmux/SKILL.md`](skills/zmux/SKILL.md)) for the full agent playbook.
+
+### Pure Skill install
+
+```sh
+# Install via the Skills CLI (from skills/zmux/SKILL.md)
+npx skills add smithersai/zmux
+
+# Or install directly from the raw GitHub URL
+mkdir -p ~/.agents/skills/zmux
+curl -fsSL https://raw.githubusercontent.com/smithersai/zmux/main/SKILL.md \
+  -o ~/.agents/skills/zmux/SKILL.md
+```
+
+### Pure MCP setup
+
+`zmux mcp` ships built into the single native `zmux` binary (MCP protocol `2024-11-05` and `2025-03-26`, auto-spawns `zmuxd` by default, zero Node/Python daemon required). If you prefer zero-install, `@smithers/zmux-cli` downloads and SHA-256 verifies the native binary on first run and forwards `mcp` and stdio directly (`bunx @smithers/zmux-cli mcp`).
+
+**Claude Code:**
+
+```sh
+claude mcp add zmux -- zmux mcp
+# Zero-install alternative:
+claude mcp add zmux -- bunx @smithers/zmux-cli mcp
+```
+
+**Codex:**
+
+```sh
+codex mcp add zmux -- zmux mcp
+# Zero-install alternative:
+codex mcp add zmux -- bunx @smithers/zmux-cli mcp
+```
+
+**Cursor (`.cursor/mcp.json`):**
+
+```jsonc
+{
+  "mcpServers": {
+    "zmux": {
+      "command": "zmux",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Antigravity (`~/.gemini/antigravity/mcp_config.json`):**
+
+```jsonc
+{
+  "mcpServers": {
+    "zmux": {
+      "command": "zmux",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For zero-install in Cursor or Antigravity, set `"command": "bunx"` and `"args": ["@smithers/zmux-cli", "mcp"]`.
+
+### Verified MCP tool catalog (`src/cli/mcp_tools.zig`)
+
+| Tool | Backing RPC | Required args | Optional args | Description |
+|------|-------------|---------------|---------------|-------------|
+| `zmux_list_sessions` | `session.list` | *(none)* | *(none)* | List all zmux sessions and panes with PID, state, and title metadata |
+| `zmux_create_session` | `session.create` | *(none)* | `name`, `command`, `cwd`, `rows` (`1..65535`), `cols` (`1..65535`) | Create a new zmux session and PTY pane |
+| `zmux_send_input` | `session.send` | `target`, `text` | `enter` (bool, default `false`) | Send UTF-8 text input to a running session or pane |
+| `zmux_send_key` | `session.sendKey` | `target`, `key` | *(none)* | Send a named tmux-style key (`Enter`, `C-c`, `Escape`, `ArrowUp`, `F1`-`F12`) |
+| `zmux_read_screen` | `session.screen` (`session.capture` fallback on v0.4.0) | `target` | `scrollback` (`>= 0`, default `0`), `includeCells` (default `false`) | Read rendered VT screen state, OSC metadata, plain text, lines, and optional cell matrix |
+| `zmux_wait` | `pane.wait` | `target` (+ at least one condition) | `pattern`, `exit`, `idleMs` (`>= 1`), `commandDone`, `timeoutMs` (`>= 1`, default `30000`) | Wait server-side until a pane matches text, exits, goes idle, or finishes a shell command |
+| `zmux_exec` | `pane.exec` | `target`, `command` | `timeoutMs` (`>= 1`, default `30000`) | Execute a shell command inside a live shell pane and collect `{exitCode, output, outputBase64, timedOut, durationMs}` |
+| `zmux_signal` | `pane.signal` | `target`, `signal` | *(none)* | Send a POSIX signal (`INT`, `TERM`, `KILL`, `HUP`, `STOP`, `CONT`, `WINCH`, `USR1`, `USR2`) to a pane |
+| `zmux_terminate` | `session.terminate` | `target` | *(none)* | Terminate a session or pane and clean up its PTY process |
+
 ## Why zmux
 
 `tmux(1)` is a great interactive multiplexer for humans, but a painful programmatic substrate. Its control mode bolts a line-oriented protocol onto a CLI, its state hides behind opaque format strings, and embedding it means shelling out to a binary you do not own. `zmux` keeps tmux's daemon-owns-the-PTY architecture and reimagines everything else for apps and agents:
@@ -159,13 +237,13 @@ zmux doctor --json
 
 ### Built-in MCP server for coding agents
 
-Register the native binary directly with Claude Code, Cursor, or any stdio MCP host (zero Node/Python runtime required):
+Register the native binary directly with Claude Code, Codex, Cursor, Antigravity, or any stdio MCP host (zero Node/Python runtime required, or use `bunx @smithers/zmux-cli mcp` for zero-install):
 
 ```sh
 claude mcp add zmux -- zmux mcp
 ```
 
-`zmux mcp` exposes 9 tools: `zmux_list_sessions`, `zmux_create_session`, `zmux_send_input`, `zmux_send_key`, `zmux_read_screen`, `zmux_wait`, `zmux_exec`, `zmux_signal`, and `zmux_terminate`.
+`zmux mcp` exposes 9 tools: `zmux_list_sessions`, `zmux_create_session`, `zmux_send_input`, `zmux_send_key`, `zmux_read_screen`, `zmux_wait`, `zmux_exec`, `zmux_signal`, and `zmux_terminate`. See [Use zmux Purely as an AI Agent Skill or MCP](#use-zmux-purely-as-an-ai-agent-skill-or-mcp), [`SKILL.md`](SKILL.md), and [`docs/agents.md`](docs/agents.md) for all client configs, schemas, and multi-turn TUI playbooks.
 
 ### Remote sessions over SSH
 

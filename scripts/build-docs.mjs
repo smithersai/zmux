@@ -339,6 +339,8 @@ function main() {
 
   const coreDocs = [
     { slug: "readme.md", title: "README", summary: "Overview, installation, JSON-RPC API, and Zig embedding guide", src: "README.md" },
+    { slug: "skill.md", title: "Agent Skill (SKILL.md)", summary: "Complete agent skill covering zmuxd, native zmux mcp tools, CLI verbs, TUI playbooks, and SDKs", src: "SKILL.md" },
+    { slug: "agents-guide.md", title: "Pure Skill and Pure MCP Guide", summary: "Architecture diagram and setup guide for using zmux purely as an AI agent skill or MCP server", src: "docs/agents.md" },
     { slug: "changelog.md", title: "Changelog", summary: "Release history including v0.4.0 D1 to D6 hardening decisions", src: "CHANGELOG.md" },
     { slug: "contributing.md", title: "Contributing", summary: "Setup, Smithers Cloud MCP workflow, trusted vs untrusted execution, and landing flow", src: "CONTRIBUTING.md" },
     { slug: "agents.md", title: "Agent and Factory Guide", summary: "Cloud MCP tools, one-time sandbox auth, Uphill rules, and jj workflow", src: "AGENTS.md" },
@@ -531,6 +533,9 @@ ${renderMarkdown(mythicalMd)}
   copyFileSync(join(ROOT, ".smithers", "playground", "index.html"), join(OUT, "playground", "index.html"))
   if (existsSync(join(ROOT, "scripts", "install.sh"))) {
     copyFileSync(join(ROOT, "scripts", "install.sh"), join(OUT, "install.sh"))
+  }
+  if (existsSync(join(ROOT, "SKILL.md"))) {
+    copyFileSync(join(ROOT, "SKILL.md"), join(OUT, "SKILL.md"))
   }
 
   const scorePills = (auditJson.categories ?? [])

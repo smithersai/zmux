@@ -325,6 +325,7 @@ const testPackaging = S.Shell.Test({
     "--test",
     "scripts/install.test.mjs",
     "scripts/generate-homebrew.test.mjs",
+    "scripts/skill-sync.test.mjs",
     "sdk/cli-npm/test/launcher.test.mjs"
   ],
   data: [
@@ -332,6 +333,12 @@ const testPackaging = S.Shell.Test({
     S.file("scripts/install.test.mjs"),
     S.file("scripts/generate-homebrew.mjs"),
     S.file("scripts/generate-homebrew.test.mjs"),
+    S.file("scripts/skill-sync.test.mjs"),
+    S.file("SKILL.md"),
+    S.file("skills/zmux/SKILL.md"),
+    S.file("docs/agents.md"),
+    S.file("README.md"),
+    S.file("src/cli/mcp_tools.zig"),
     S.file("packaging/homebrew/zmux.rb.tmpl"),
     S.glob("sdk/cli-npm/**")
   ],
@@ -498,6 +505,9 @@ const docsSite = S.Shell.Build({
     S.file("scripts/build-docs.mjs"),
     S.file("scripts/install.sh"),
     S.file("README.md"),
+    S.file("SKILL.md"),
+    S.file("skills/zmux/SKILL.md"),
+    S.file("docs/agents.md"),
     S.file("CHANGELOG.md"),
     S.file("CONTRIBUTING.md"),
     S.file("AGENTS.md"),
