@@ -16,11 +16,12 @@ Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write`
 
 1. Fast check: `zig fmt --check src test bench build.zig build.zig.zon` and affected per-module `smthrs test //:test<Module>`
 2. Factory & contract check: `smthrs test '//.smithers/...'`
-3. Lighthouse backpressure audit: `uphill --compare HEAD --compact`
-4. Full verification: `smthrs ci '//...'` and `smthrs run //:bench`
+3. Formal proofs & benchmark compile check: `lake --dir formal build` (21 Lean 4.32.0 theorems, zero `sorry`) and `zig build bench-check` (17 suites, 114 benchmarks)
+4. Lighthouse backpressure audit: `uphill --compare HEAD --compact`
+5. Full verification: `smthrs ci '//...'` and `smthrs run //:bench`
 
 ## Hard invariants
 
-- Never weaken tests, drop requirements, or silently alter the v0.4.0 D1-D6 JSON-RPC wire contract.
+- Never weaken tests, drop requirements, or silently alter the v0.4.0 D1-D6 JSON-RPC wire contract or the Zig embedding API consumed by [`claude-p`](https://github.com/smithersai/claude-p) and [Smithers](https://github.com/smithersai/smithers).
 - Keep public user-facing copy in `.smithers/home.json`, docs, and wiki free of semicolons and em dashes.
 - Person-only actions (`pull/merge`, `issue/triage`, `todo/commit`, `secrets/write`) remain strictly human-only.

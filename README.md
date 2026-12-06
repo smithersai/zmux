@@ -2,7 +2,7 @@
 
 A headless, zero-dependency PTY session multiplexer and terminal intelligence daemon written in Zig. A long-lived daemon (`zmuxd`) owns the mux tree, PTY child processes, bounded scrollback ring buffers, and a pure-Zig VT100/xterm/OSC terminal state engine. Clients attach over a UNIX-domain JSON-RPC 2.0 socket through the unified `zmux` CLI, built-in `zmux mcp` server, official TypeScript and Python SDKs, the authenticated `zmux-ws` web bridge, or the embeddable `libzmux` C99 ABI.
 
-`zmux` is the session backbone behind the [Smithers App](https://github.com/smithersai) and is built for any application that needs persistent, inspectable terminal sessions without depending on `tmux(1)`: native desktop apps, web terminals (`xterm.js`), coding agents (Claude Code, Codex, MCP hosts), SSH workflows, and CI fixtures all attach to the same daemon model.
+`zmux` is the PTY session backbone of the [Smithers ecosystem](https://smithers.sh) ([`smithersai/smithers`](https://github.com/smithersai/smithers)), powering both Smithers interactive agent sessions and [`claude-p`](https://github.com/smithersai/claude-p)'s in-process Claude Code driver. It also works completely standalone for any application that needs persistent, inspectable terminal sessions without depending on `tmux(1)`: native desktop apps, web terminals (`xterm.js`), coding agents (Claude Code, Codex, MCP hosts), SSH workflows, and CI fixtures all attach to the same daemon model.
 
 ```text
 ┌────────────────────────────┐     UNIX socket / JSON-RPC 2.0      ┌─────────────────────────────┐
@@ -30,6 +30,18 @@ A headless, zero-dependency PTY session multiplexer and terminal intelligence da
 ## Architectural thesis: headless backbone, not terminal chrome
 
 `zmux` is intentionally focused on being the fast, secure, programmatic PTY backbone. Status bars, popups, copy-mode UIs, mouse menus, and `.tmux.conf` scripting belong in the host application (your terminal emulator, desktop app, web UI, or coding agent), not baked into the daemon. Like tmux, `zmux` keeps sessions alive across client and app restarts while `zmuxd` and its PTY children run. It does not persist live processes across an OS reboot.
+
+## How `zmux` fits in the Smithers stack
+
+Use `zmux` standalone as a CLI, Zig package, C99 library, or stdio MCP server, or compose it with the rest of the [Smithers ecosystem](https://smithers.sh):
+
+| Package | Role | Connection to `zmux` |
+|---------|------|----------------------|
+| **[Smithers](https://smithers.sh)** ([`smithersai/smithers`](https://github.com/smithersai/smithers)) | Durable TypeScript and [VibeLang](https://vibelang.sh) workflow engine and coding factory | Hosts persistent interactive agent terminals and build panes over `zmuxd`, `@smithers/zmux`, and `@smithers/zmux-effect` |
+| **[`claude-p`](https://github.com/smithersai/claude-p)** | Headless `claude -p` emulator for workflows and scripts | Imports `zmux` as a Zig dependency and drives interactive Claude Code inside an in-process `zmux` PTY |
+| **[VibeLang](https://vibelang.sh)** ([`smithersai/vibelang`](https://github.com/smithersai/vibelang)) | Domain languages on TypeScript and Effect v4 | Powers the [`@smithers/zmux-effect`](sdk/effect/) SDK (`ZmuxClient`, scoped `AttachedPane`, `Stream` output) |
+| **[`dangerouslyusebrowser`](https://github.com/smithersai/dangerouslyusebrowser)** | Native Chromium runtime and `incur` MCP for autonomous browser workflows | Companion agent-runtime primitive alongside `zmux` (terminal PTYs + browser control) |
+| **[`ghostty-effect`](https://github.com/smithersai/ghostty-effect)** | Effect v4 and VibeLang browser terminal emulator | Composes with `@smithers/zmux-effect` and `zmux-ws` to render live panes in Smithers web UIs |
 
 ## What's supported
 
@@ -369,7 +381,7 @@ lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axi
 
 ### Verification pillars
 
-- **Formal verification ([`formal/ZmuxFormal.lean`](formal/ZmuxFormal.lean)):** Lean 4.32.0 machine-checked proofs (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) covering `ScrollbackBuffer` ring-buffer monotonic `startOffset`/`endOffset` & eviction bounds across arbitrary wraps, pane respawn generation strict monotonicity & respawn event gating, and `mux.Manager` session/pane attach-detach referential integrity (zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence).
+- **Formal verification ([`formal/ZmuxFormal.lean`](formal/ZmuxFormal.lean)):** 21 machine-checked Lean 4.32.0 theorems (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) covering `ScrollbackBuffer` ring-buffer monotonic `startOffset`/`endOffset` & eviction bounds across arbitrary wraps, pane respawn generation strict monotonicity & respawn event gating, and `mux.Manager` session/pane attach-detach referential integrity (zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence).
 - **Coverage-guided fuzzing (`fuzzCoverage` / `zig build fuzz`):** Dedicated fuzz harnesses across every core Zig module under `test/fuzz/`, executed as cached bounded coverage-guided runs via `smthrs test //:fuzzCoverage` (plus live PTY/UNIX-socket chaos fuzzing via `//:fuzzLive` and `zig build fuzz --fuzz=25K`).
 - **Benchmarks (`zig build bench` / `smthrs run //:bench`):** 17 per-module benchmark suites (114 benchmarks) under `bench/` comparing against `bench/baseline.json` with reproducible warmup and latency reporting.
 

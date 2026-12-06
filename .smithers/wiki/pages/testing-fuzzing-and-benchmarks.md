@@ -23,11 +23,18 @@ Every quality gate in `zmux` is declared as a cacheable target in `PACKAGE.ts` o
 - `//:fuzzLive` (exclusive tier) runs stateful model-checking fuzzers against real PTYs and UNIX sockets.
 - Weekly `fuzz-soak` runs extended 1M-iteration campaigns and minimizes any crash into a corpus seed.
 
+## Formal verification (Lean 4)
+
+- `formal/ZmuxFormal.lean` proves 21 machine-checked Lean 4.32.0 theorems (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) via `lake --dir formal build`:
+  1. `ScrollbackBuffer` (`src/buffer.zig`): ring capacity, wrap bounds, monotonic `startOffset` and `endOffset`, exact eviction counts, and `snapshotTail` bounds across arbitrary append sequences.
+  2. Generation monotonicity and respawn gating (`src/mux/respawn.zig`, `src/native/session.zig`): strict generation increment on respawn, invariance on rejected respawns, and respawn gate blocking/unblocking.
+  3. Attach-detach referential integrity (`src/mux/attach.zig`, `src/mux/invariants.zig`): zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence.
+
 ## Incremental benchmarks and Lighthouse backpressure
 
-- Every core subsystem has a benchmark target (`//:benchBuffer` through `//:benchSocketPath`, 13 suites and 96 tracked benchmarks) that writes `.benchmarks/<module>.json` as a cacheable output. `smthrs run //:bench` aggregates all cached and fresh results against `bench/baseline.json`.
+- Every core subsystem has a benchmark target (`//:benchBuffer` through `//:benchCApi`, 17 suites and 114 tracked benchmarks) that writes `.benchmarks/<module>.json` as a cacheable output. `smthrs run //:bench` aggregates all cached and fresh results against `bench/baseline.json`.
 - Uphill (`.agents/uphill/uphill.yaml`) plus the Smithers Cloud factory check score six categories from 0 to 100 in a Lighthouse-style audit report:
-  1. **Footprint** (all 84 Zig files <= 600 production lines and <= 24 kB, zero external dependencies)
+  1. **Footprint** (every Zig file in `src/` <= 600 production lines and <= 24 kB, zero external dependencies)
   2. **Style and TigerStyle** (`zig fmt`, max function length <= 70 lines, line length <= 120, `std.debug.assert` density >= 15 per kLOC)
   3. **Correctness** (zero production `@panic`/`unreachable`, zero TODOs, zero `std.debug.print`, zero silent `catch {}`)
   4. **Testing** (subsystem unit test density >= 20, 100% fuzz harness parity, 100% benchmark suite parity)

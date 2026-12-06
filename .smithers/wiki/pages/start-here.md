@@ -21,7 +21,7 @@ Every subsystem is organized as a public root facade (`src/<module>.zig`) backed
 | Module | Owns |
 | --- | --- |
 | `src/main.zig` | Public Zig library entry point exporting `Server`, `SessionManager`, `NativeSession`, `vt`, `reactor`, `cli`, `c_api`, and submodules |
-| `src/cli.zig` | Unified `zmux` CLI with auto-spawn default, 18 verbs, built-in `zmux mcp` server, `zmux ssh`, and `zmux doctor` |
+| `src/cli.zig` | Unified `zmux` CLI with auto-spawn default, 20 verbs, built-in `zmux mcp` server, `zmux ssh`, and `zmux doctor` |
 | `src/daemon.zig` | `zmuxd` CLI entrypoint, working directory isolation (`/`), startup lock, and signal handling |
 | `src/connect.zig` | `zmux-connect` interactive CLI client, raw mode, `SIGWINCH` forwarding, and auto-spawn |
 | `src/server.zig` | Multi-client UNIX-socket accept loop, peer-credential checks, 39 RPC handlers, and slow-client backpressure |
