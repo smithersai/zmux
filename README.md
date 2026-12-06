@@ -381,9 +381,14 @@ lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axi
 
 ### Verification pillars
 
-- **Formal verification ([`formal/ZmuxFormal.lean`](formal/ZmuxFormal.lean)):** 21 machine-checked Lean 4.32.0 theorems (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) covering `ScrollbackBuffer` ring-buffer monotonic `startOffset`/`endOffset` & eviction bounds across arbitrary wraps, pane respawn generation strict monotonicity & respawn event gating, and `mux.Manager` session/pane attach-detach referential integrity (zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence).
-- **Coverage-guided fuzzing (`fuzzCoverage` / `zig build fuzz`):** Dedicated fuzz harnesses across every core Zig module under `test/fuzz/`, executed as cached bounded coverage-guided runs via `smthrs test //:fuzzCoverage` (plus live PTY/UNIX-socket chaos fuzzing via `//:fuzzLive` and `zig build fuzz --fuzz=25K`).
-- **Benchmarks (`zig build bench` / `smthrs run //:bench`):** 17 per-module benchmark suites (114 benchmarks) under `bench/` comparing against `bench/baseline.json` with reproducible warmup and latency reporting.
+| Gate | Command | What it checks |
+| --- | --- | --- |
+| Lean | `cd verify/lean && lake build` | Ring and session invariants, CSI recovery, frame length limits, descriptor close and process reaping. |
+| Differential oracle | `python3 verify/oracle/check.py` after the Lean build | Zig and Lean agreed on the start index, retained length and stream offsets across 4,096 deterministic append traces in Cloudflare. |
+| SMT | `python3 verify/smt/run_smt_suite.py --check` | Checks production source pins, satisfiable hypotheses and absence of counterexamples for each arithmetic model. |
+| Resource inventory | `zig build check-memory-audit` | Checks every Zig source digest against the [ownership inventory](MEMORY.md). |
+| Tests and fuzzing | `zig build test`, `zig build fuzz --fuzz=25K`, `zig build fuzz-live --fuzz=200` | Unit and integration suites, allocation failures, concurrent accounting, live PTYs and UNIX sockets. |
+| Benchmarks | `zig build bench` and `python3 bench/ring_parity.py` | The ring comparison alternates fresh allocation and reuse. Each of 101 samples per mode passed byte-for-byte comparison in Cloudflare. It reports median, p95, p99 and IQR. |
 
 Every subsystem declares its exact Zig dependency closure in [`PACKAGE.ts`](PACKAGE.ts) and runs through Smithers Cloud ([smithers.sh/smithersai/zmux](https://smithers.sh/smithersai/zmux)) with shared read-only caching at `https://build.smithers.sh` and continuous Uphill Lighthouse backpressure audits:
 

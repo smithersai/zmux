@@ -1,0 +1,21 @@
+{
+  "admission": {
+    "src/server.zig#pub const max_client_connections": "ea45dcb4ccd75ae261987f0eedd0db6bfe0fa098eaa6c87289ce708c9aa2e2d7",
+    "src/server/accept.zig#pub fn admit(": "1f16b69ce9066e823885361c72dd047838d3d7661c9ab7337d92ccd0e305c490",
+    "src/server/lifecycle.zig#pub fn finishActiveConnection(": "9aa38a57d596c2337d7183a359cd46c3fe1d69d3fb1d1bbacec22c9c175f7ae2"
+  },
+  "ring": {
+    "src/buffer.zig#pub const max_capacity": "2398b8ea73aa3311b2542b1fe92c94ff3f9cfaba1ff7856fa706a7574cbbb45e",
+    "src/buffer.zig#pub fn append(": "91cf000d61875b23502d5e4f27d0fb6fd0521d8e6565983230646d544385c464"
+  },
+  "frame": {
+    "src/rpc_line_reader.zig#pub fn nextBufferedLineAlloc(": "df61e7d667b40bcfd9f0a8422f50be82e5384f6c309e5683bc81d8f4466986b2"
+  },
+  "cstring": {
+    "src/c_api/scrollback.zig#pub fn allocCString(": "2e6a7c0991b69e0553c68887bb16bf61f86272360146a07eb0b2f80e080591e8"
+  },
+  "epoll": {
+    "src/reactor/epoll.zig#const max_batch": "99779960c96646a2be46201cdd41cc2cc706a30c39983e28967d278a8f6ebca9",
+    "src/reactor/epoll.zig#pub fn wait(": "2868b4c07338d004b80f0b8fbc9c37f2b8046000c38a2c83bade7bfbc1c99bee"
+  }
+}

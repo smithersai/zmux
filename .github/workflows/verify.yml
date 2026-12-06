@@ -1,0 +1,23 @@
+name: Verify resource and protocol invariants
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+      - run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat verify/lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: zig build check-memory-audit
+      - run: python3 verify/smt/run_smt_suite.py --check
+      - run: lake build
+        working-directory: verify/lean
+      - run: python3 verify/oracle/check.py
+      - run: python3 bench/ring_parity.py

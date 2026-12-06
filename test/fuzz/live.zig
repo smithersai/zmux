@@ -346,6 +346,8 @@ fn fuzzLiveUnixSocketServerChaos(_: void, smith: *std.testing.Smith) !void {
     defer sys.close(ctrl_fd);
     var ctrl_reader: LineReader = .{};
 
+    var created_session_id: ?[]u8 = null;
+    defer if (created_session_id) |id| allocator.free(id);
     var created_pane_id: ?[]u8 = null;
     defer if (created_pane_id) |id| allocator.free(id);
     var attached_client_id: ?[]u8 = null;
@@ -389,8 +391,9 @@ fn fuzzLiveUnixSocketServerChaos(_: void, smith: *std.testing.Smith) !void {
                 try sys.sendAll(ctrl_fd, req);
                 var resp = try readResponseMatchingId(allocator, io, &ctrl_reader, ctrl_fd, next_id);
                 defer resp.deinit();
-                const res = resp.value.object.get("result").?.object;
-                created_pane_id = try allocator.dupe(u8, res.get("id").?.string);
+                const result = resp.value.object.get("result") orelse return error.SessionCreateFailed;
+                created_pane_id = try allocator.dupe(u8, result.object.get("paneId").?.string);
+                created_session_id = try allocator.dupe(u8, result.object.get("sessionId").?.string);
                 next_id += 1;
             },
             .attach_client => {
@@ -491,7 +494,7 @@ fn fuzzLiveUnixSocketServerChaos(_: void, smith: *std.testing.Smith) !void {
                 }
             },
             .terminate_session => {
-                const target = created_pane_id orelse continue;
+                const target = created_session_id orelse continue;
                 const req = try std.fmt.allocPrint(
                     allocator,
                     "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session.terminate\",\"params\":{{\"sessionId\":{f}}}}}\n",
@@ -501,7 +504,10 @@ fn fuzzLiveUnixSocketServerChaos(_: void, smith: *std.testing.Smith) !void {
                 try sys.sendAll(ctrl_fd, req);
                 var resp = try readResponseMatchingId(allocator, io, &ctrl_reader, ctrl_fd, next_id);
                 defer resp.deinit();
+                try std.testing.expect(resp.value.object.get("result") != null);
                 allocator.free(target);
+                created_session_id = null;
+                allocator.free(created_pane_id.?);
                 created_pane_id = null;
                 next_id += 1;
             },

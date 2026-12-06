@@ -54,6 +54,9 @@ comptime {
 }
 
 pub fn build(b: *std.Build) void {
+    const audit = b.addSystemCommand(&.{ "python3", "scripts/check-memory-audit.py" });
+    b.step("check-memory-audit", "Check the resource ownership inventory").dependOn(&audit.step);
+
     var target = b.standardTargetOptions(.{});
     if (target.result.os.tag == .macos and target.query.os_version_min == null) {
         var query = target.query;

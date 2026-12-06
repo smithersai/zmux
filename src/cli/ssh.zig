@@ -225,10 +225,12 @@ pub fn buildSshArgs(allocator: std.mem.Allocator, cfg: SshArgsConfig) ![][]u8 {
         try appendDup(allocator, &list, opt);
     }
 
-    const forward = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ cfg.local_socket, cfg.remote_socket });
-    errdefer allocator.free(forward);
     try appendDup(allocator, &list, "-L");
-    try list.append(allocator, forward);
+    {
+        const forward = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ cfg.local_socket, cfg.remote_socket });
+        errdefer allocator.free(forward);
+        try list.append(allocator, forward);
+    }
 
     try appendDup(allocator, &list, "--");
     try appendDup(allocator, &list, cfg.host);
@@ -456,4 +458,19 @@ test "ReconnectState tracks generation, offset resumption, and capped exponentia
     try std.testing.expectEqual(@as(?u64, 400), st.nextBackoffMs());
     try std.testing.expectEqual(@as(?u64, 500), st.nextBackoffMs());
     try std.testing.expectEqual(@as(?u64, null), st.nextBackoffMs());
+}
+
+test "SSH argument construction releases partial results on allocation failure" {
+    const Case = struct {
+        fn build(allocator: std.mem.Allocator) !void {
+            const argv = try buildSshArgs(allocator, .{
+                .host = "test-host",
+                .local_socket = "/tmp/local.sock",
+                .remote_socket = "/tmp/remote.sock",
+                .remote_command = "true",
+            });
+            defer freeSshArgs(allocator, argv);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.build, .{});
 }

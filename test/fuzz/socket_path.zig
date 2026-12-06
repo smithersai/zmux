@@ -191,10 +191,10 @@ fn fuzzIsDefaultManaged(_: void, smith: *Smith) !void {
     // A file directly in `$HOME/.smithers` is managed for any nonempty HOME.
     const home_value = home orelse return;
     if (home_value.len == 0) return;
-    var end = home_value.len;
-    while (end > 1 and home_value[end - 1] == '/') end -= 1;
+    // The separator in the format string supplies the slash for a root HOME.
+    const prefix = std.mem.trimEnd(u8, home_value, "/");
     var managed_buf: [home_buf.len + 32]u8 = undefined;
-    const managed = try std.fmt.bufPrint(&managed_buf, "{s}/.smithers/{s}", .{ home_value[0..end], name });
+    const managed = try std.fmt.bufPrint(&managed_buf, "{s}/.smithers/{s}", .{ prefix, name });
     try std.testing.expect(socket_path.isDefaultManaged(managed, FuzzEnv.get));
 }
 
@@ -261,6 +261,7 @@ test "fuzz: socket_path.isDefaultManaged accepts managed parents only" {
                 .{ .slice = "/home/u/.smithers/s.sock" },
                 .{ .slice = "sock" },
             }),
+            corpus.seed(&.{ .{ .int = 2 }, .{ .int = 1 }, .{ .slice = "///" }, .{ .int = 1 }, .{ .slice = "/.smithers/x" }, .{ .slice = "x" } }),
             corpus.seed(&.{ .{ .int = 0 }, .{ .int = 1 }, .{ .slice = "/tmp/zmux-0/x" }, .{ .slice = "" } }),
         },
     });

@@ -195,3 +195,23 @@ test "fuzz: ScrollbackBuffer differential state machine and OOM safety" {
         },
     });
 }
+
+fn fuzzFailedSnapshotRetry(_: void, smith: *std.testing.Smith) !void {
+    var bytes: [256]u8 = undefined;
+    const payload = corpus.drawBytes(smith, &bytes);
+    if (payload.len == 0) return;
+    const cap: usize = smith.valueRangeAtMost(u16, 1, bytes.len);
+    var ring = try ScrollbackBuffer.init(std.testing.allocator, cap);
+    defer ring.deinit();
+    ring.append(payload);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ring.snapshot(failing.allocator()));
+    const retry = try ring.snapshot(std.testing.allocator);
+    defer std.testing.allocator.free(retry);
+    try std.testing.expectEqualSlices(u8, payload[payload.len -| cap..], retry);
+    try std.testing.expectEqual(@as(u64, payload.len), ring.endOffset());
+}
+
+test "fuzz: failed snapshot is retryable after eviction" {
+    try std.testing.fuzz({}, fuzzFailedSnapshotRetry, .{ .corpus = &.{corpus.sliceSeed("abcdefgh")} });
+}

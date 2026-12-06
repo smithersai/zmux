@@ -14,3 +14,4 @@ __pycache__/
 .pytest_cache/
 .smithers/node_modules/
 formal/.lake/
+verify/lean/.lake/

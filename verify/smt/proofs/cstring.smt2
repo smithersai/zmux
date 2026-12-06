@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(declare-const n (_ BitVec 64))
+(assert (distinct n #xffffffffffffffff))
+(check-sat)
+(assert (not (bvult n (bvadd n #x0000000000000001))))
+(check-sat)

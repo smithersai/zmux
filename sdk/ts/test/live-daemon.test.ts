@@ -189,19 +189,20 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       const liveChunks: string[] = [];
       pane.on("data", (bytes) => liveChunks.push(dec.decode(bytes)));
 
-      await pane.send("printf 'MARKER_ALPHA_111\\n'", true);
+      await pane.send("printf 'MARKER_%s\\n' ALPHA_111", true);
       const hit1 = await pane.waitFor({ pattern: "MARKER_ALPHA_111", timeoutMs: 5000 });
       expect(hit1.reason).toBe("pattern");
       expect(hit1.match).toBe("MARKER_ALPHA_111");
 
       // Reconnect on v0.4.0 daemon must NOT duplicate MARKER_ALPHA_111
       const beforeReconnectCount = (pane.bufferedText.match(/MARKER_ALPHA_111/g) ?? []).length;
+      expect(beforeReconnectCount).toBe(1);
       await pane.reconnect();
       const afterReconnectCount = (pane.bufferedText.match(/MARKER_ALPHA_111/g) ?? []).length;
       expect(afterReconnectCount).toBe(beforeReconnectCount);
 
       // Post-reconnect live output & exit detection
-      await pane.send("echo MARKER_BETA_222 && exit 7", true);
+      await pane.send("echo MARKER_'BETA_222' && exit 7", true);
       const hit2 = await pane.waitFor({ pattern: "MARKER_BETA_222", timeoutMs: 5000 });
       expect(hit2.reason).toBe("pattern");
 

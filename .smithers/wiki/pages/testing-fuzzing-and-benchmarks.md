@@ -25,10 +25,12 @@ Every quality gate in `zmux` is declared as a cacheable target in `PACKAGE.ts` o
 
 ## Formal verification (Lean 4)
 
-- `formal/ZmuxFormal.lean` proves 21 machine-checked Lean 4.32.0 theorems (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) via `lake --dir formal build`:
+- `formal/ZmuxFormal.lean` proves ring, generation, and attachment theorems (`-DwarningAsError=true`, zero `sorry`, zero custom axioms) via `lake --dir verify/lean build`:
   1. `ScrollbackBuffer` (`src/buffer.zig`): ring capacity, wrap bounds, monotonic `startOffset` and `endOffset`, exact eviction counts, and `snapshotTail` bounds across arbitrary append sequences.
   2. Generation monotonicity and respawn gating (`src/mux/respawn.zig`, `src/native/session.zig`): strict generation increment on respawn, invariance on rejected respawns, and respawn gate blocking/unblocking.
   3. Attach-detach referential integrity (`src/mux/attach.zig`, `src/mux/invariants.zig`): zero dangling clients, unique client IDs, atomic `switchClient`, owner vs. remote detach semantics, and detach idempotence.
+
+The extended suite covers CSI recovery, frame admission and PTY resource release. The executable Lean oracle compares ring metadata against the production Zig implementation. `verify/smt/run_smt_suite.py` checks model source pins and runs Z3. `MEMORY.md` records the resource inventory.
 
 ## Incremental benchmarks and Lighthouse backpressure
 

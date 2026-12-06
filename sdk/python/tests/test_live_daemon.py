@@ -315,9 +315,9 @@ class AsyncLiveDaemonTests(LiveDaemonBase):
                 unsub = client.on_notification(lambda ev: seen_events.append(ev))
                 try:
                     async with await client.attach(created.pane_id, rows=24, cols=80) as pane:
-                        # Concurrent RPC call while attached and streaming!
+                        # Split the markers so terminal input echo cannot satisfy either output wait.
                         await asyncio.gather(
-                            pane.send("echo ASYNC_FIRST && echo ASYNC_SECOND", enter=True),
+                            pane.send("echo ASYNC_'FIRST' && echo ASYNC_'SECOND'", enter=True),
                             client.ping(),
                             pane.resize(28, 96),
                         )
@@ -331,7 +331,7 @@ class AsyncLiveDaemonTests(LiveDaemonBase):
 
                         # Reconnect deduplication on async pane
                         await pane.reconnect(rows=25, cols=90)
-                        await pane.send("echo ASYNC_RECONNECTED", enter=True)
+                        await pane.send("echo ASYNC_'RECONNECTED'", enter=True)
                         res3 = await pane.wait_for(pattern="ASYNC_RECONNECTED", timeout=5.0)
                         self.assertTrue(res3.matched)
                         self.assertNotIn("ASYNC_FIRST", res3.text or "")

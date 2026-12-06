@@ -138,6 +138,10 @@
       "inputs": [
         "PACKAGE.ts",
         "build.zig",
+        "MEMORY.md",
+        "verify/lean/Zmux.lean",
+        "verify/smt/run_smt_suite.py",
+        "verify/oracle/check.py",
         ".agents/uphill/uphill.yaml",
         ".agents/uphill/rules.md",
         ".smithers/flows/uphill/flow.ts",

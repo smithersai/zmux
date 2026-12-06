@@ -16,7 +16,7 @@ Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write`
 
 1. Fast check: `zig fmt --check src test bench build.zig build.zig.zon` and affected per-module `smthrs test //:test<Module>`
 2. Factory & contract check: `smthrs test '//.smithers/...'`
-3. Formal proofs & benchmark compile check: `lake --dir formal build` (21 Lean 4.32.0 theorems, zero `sorry`) and `zig build bench-check` (17 suites, 114 benchmarks)
+3. Formal proofs & benchmark compile check: `lake --dir verify/lean build` (Lean 4.35.0, zero `sorry`) and `zig build bench-check` (17 suites, 114 benchmarks)
 4. Lighthouse backpressure audit: `uphill --compare HEAD --compact`
 5. Full verification: `smthrs ci '//...'` and `smthrs run //:bench`
 

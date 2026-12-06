@@ -138,3 +138,36 @@ test "fuzz: log.format always emits valid single-line JSON under arbitrary paylo
         },
     });
 }
+
+fn fuzzConcurrentAdmission(_: void, smith: *std.testing.Smith) !void {
+    const Worker = struct {
+        stamps: [64]i64,
+        accounted: u64 = 0,
+
+        fn run(self: *@This(), limiter: *log.RateLimiter) void {
+            for (self.stamps) |stamp| {
+                if (limiter.admit(stamp)) |suppressed| self.accounted += suppressed + 1;
+            }
+        }
+    };
+    var limiter: log.RateLimiter = .{ .interval_ms = smith.valueRangeAtMost(i64, 1, 32) };
+    var workers: [4]Worker = undefined;
+    var threads: [workers.len]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&workers) |*worker| {
+            worker.accounted = 0;
+            for (&worker.stamps) |*stamp| stamp.* = smith.valueRangeAtMost(i64, 0, 255);
+            threads[started] = try std.Thread.spawn(.{}, Worker.run, .{ worker, &limiter });
+            started += 1;
+        }
+    }
+    var accounted = limiter.suppressed.load(.monotonic);
+    for (workers) |worker| accounted += worker.accounted;
+    try std.testing.expectEqual(@as(u64, 256), accounted);
+}
+
+test "fuzz: concurrent limiter accounts for emissions and suppressed calls" {
+    try std.testing.fuzz({}, fuzzConcurrentAdmission, .{});
+}

@@ -1,0 +1,14 @@
+name = "zmux_verify"
+defaultTargets = ["Zmux", "ringOracle"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[require]]
+name = "zmux_formal"
+path = "../../formal"
+
+[[lean_lib]]
+name = "Zmux"
+
+[[lean_exe]]
+name = "ringOracle"
+root = "Oracle"

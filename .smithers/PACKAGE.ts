@@ -91,6 +91,10 @@ const wikiCheck = S.Shell.Test({
   data: [
     ...validatorInputs,
     S.glob("//src/**/*.zig"),
+    S.file("//MEMORY.md"),
+    S.file("//verify/lean/Zmux.lean"),
+    S.file("//verify/oracle/check.py"),
+    S.file("//verify/smt/run_smt_suite.py"),
     S.file("//PACKAGE.ts"),
     S.file("//build.zig"),
     S.file("//README.md"),
