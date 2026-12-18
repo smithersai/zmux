@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-549pukNHBYb7r5UmNvhWgn1dISq9EVh9xDnLPAOR8aI='; style-src 'sha256-9nMAWQQ6QJkdE/Lmq/ZvWN77wrgpBTbLVspVVoeualg='; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-549pukNHBYb7r5UmNvhWgn1dISq9EVh9xDnLPAOR8aI='; style-src 'sha256-VfXALgkKnOI1J9gHqFwGoaNaTxbxz1jx1TQZuLrQ4bU='; base-uri 'none'; form-action 'none'; connect-src 'none'">
 <title>zmux Protocol &amp; Ring-Buffer Playground</title>
 <style>
 :root { color-scheme: light dark; font: 14.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -28,7 +28,7 @@ label { display: grid; gap: 6px; font-weight: 600; }
 textarea, select, input { font: 13px/1.45 ui-monospace, monospace; padding: 9px 10px; border: 1px solid GrayText; border-radius: 8px; background: Field; color: FieldText; width: 100%; box-sizing: border-box; }
 textarea { min-height: 92px; resize: vertical; }
 textarea#chunks { min-height: 132px; }
-.row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
 .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 button.primary { font: inherit; font-weight: 700; padding: 8px 18px; border-radius: 8px; border: 1px solid GrayText; background: ButtonFace; color: ButtonText; cursor: pointer; }
 button.secondary { font: 12.5px ui-monospace, monospace; padding: 8px 12px; border-radius: 8px; border: 1px solid GrayText; background: transparent; color: CanvasText; cursor: pointer; }
@@ -40,6 +40,20 @@ pre.term-preview { background: #0d1117; color: #e6edf3; border-color: #30363d; }
 pre { margin: 0; padding: 12px; border-radius: 8px; border: 1px solid GrayText; overflow-x: auto; font: 12.5px/1.45 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
 ul.notes { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13.5px; }
 [hidden] { display: none !important; }
+label, select, input, textarea { min-width: 0; }
+main { overflow-wrap: anywhere; }
+button { min-height: 36px; }
+button.primary { background: Highlight; color: HighlightText; border-color: Highlight; }
+:focus-visible { outline: 2px solid LinkText; outline-offset: 3px; }
+@media (max-width: 640px) {
+  .site-nav { position: static; }
+  textarea, select, input { font-size: 16px; }
+  .site-nav-links { gap: 8px 14px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button { transition: opacity 120ms ease, transform 100ms ease; }
+  button:active { transform: translateY(1px); }
+}
 </style>
 </head>
 <body>

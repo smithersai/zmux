@@ -93,7 +93,6 @@
         padding: 6px 9px;
       }
       input:focus, button:focus {
-        outline: none;
         border-color: var(--accent);
       }
       input.url { width: 220px; font-family: var(--mono); }
@@ -106,23 +105,44 @@
       }
       button:hover { border-color: var(--accent); }
       button.primary {
-        background: var(--accent);
+        background: #2563eb;
         border-color: var(--accent);
         color: #fff;
       }
-      button.primary:hover { background: var(--accent-hover); }
+      button.primary:hover { background: #1d4ed8; }
       button.danger {
         border-color: #7f1d1d;
         color: #fca5a5;
       }
       main {
         display: grid;
-        grid-template-columns: 240px 1fr 340px;
+        grid-template-columns: 240px minmax(0, 1fr) 340px;
         min-height: 0;
       }
+      main > *, .input-bar input, .connect-form { min-width: 0; }
+      .session-item { text-align: left; overflow-wrap: anywhere; }
+      :focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+      .terminal-view:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: -2px; }
+      @media (prefers-reduced-motion: no-preference) {
+        button { transition: background-color 140ms ease, border-color 140ms ease; }
+      }
       @media (max-width: 1080px) {
-        main { grid-template-columns: 200px 1fr; }
-        .inspector { display: none; }
+        .app { height: auto; min-height: 100dvh; }
+        main { grid-template-columns: 200px minmax(0, 1fr); }
+        .app .inspector { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--border); }
+        .rpc-log { max-height: 18rem; }
+        .terminal-stage { height: max(32rem, 70dvh); }
+        .session-list { max-height: 50dvh; }
+      }
+      @media (max-width: 660px) {
+        main { grid-template-columns: minmax(0, 1fr); }
+        .app .sidebar { border-right: 0; }
+        .session-list { max-height: 12rem; }
+        .connect-form { flex-basis: 100%; }
+        .connect-form input { width: 100%; }
+        .app input, .app textarea { min-width: 0; font-size: 16px; }
+        .app button { min-height: 38px; }
+        .terminal-toolbar .meta { width: 100%; overflow-wrap: anywhere; }
       }
       .sidebar, .inspector {
         background: var(--panel);
@@ -274,9 +294,9 @@
           <span id="status-pill" class="pill"><span class="dot"></span><span id="status-text">disconnected</span></span>
         </div>
         <form id="connect-form" class="connect-form">
-          <input id="ws-url" class="url" type="text" placeholder="ws://127.0.0.1:7681/ws" value="ws://127.0.0.1:7681/ws" />
-          <input id="ws-token" class="token" type="password" placeholder="Bearer token" autocomplete="off" />
-          <input id="ws-target" class="target" type="text" placeholder="Session name" value="demo" />
+          <input id="ws-url" aria-label="WebSocket URL" class="url" type="text" placeholder="ws://127.0.0.1:7681/ws" value="ws://127.0.0.1:7681/ws" />
+          <input id="ws-token" aria-label="Bearer token" class="token" type="password" placeholder="Bearer token" autocomplete="off" />
+          <input id="ws-target" aria-label="Session name" class="target" type="text" placeholder="Session name" value="demo" />
           <button type="submit" class="primary" id="btn-connect">Connect</button>
           <button type="button" id="btn-disconnect">Disconnect</button>
         </form>
@@ -309,7 +329,7 @@
           </div>
           <pre id="terminal-view" class="terminal-view" tabindex="0">Connect to a running zmux-ws bridge to attach to a live PTY session.</pre>
           <form id="cmd-form" class="input-bar">
-            <input id="cmd-input" type="text" placeholder="Type a command and press Enter (or click the terminal above for raw keystrokes)" />
+            <input id="cmd-input" aria-label="Terminal command" type="text" placeholder="Type a command and press Enter (or click the terminal above for raw keystrokes)" />
             <button type="submit" class="primary">Send</button>
           </form>
         </section>
@@ -321,8 +341,8 @@
           </div>
           <div id="rpc-log" class="rpc-log"></div>
           <form id="rpc-form" class="rpc-composer">
-            <input id="rpc-method" type="text" value="daemon.ping" placeholder="RPC method" />
-            <textarea id="rpc-params">{}</textarea>
+            <input id="rpc-method" aria-label="RPC method" type="text" value="daemon.ping" placeholder="RPC method" />
+            <textarea id="rpc-params" aria-label="RPC parameters">{}</textarea>
             <button type="submit">Send RPC</button>
           </form>
         </aside>
@@ -446,12 +466,17 @@
         for (const sess of snap.sessions) {
           for (const win of sess.windows) {
             for (const pane of win.panes) {
-              const card = document.createElement("div");
+              const card = document.createElement("button");
+              card.type = "button";
+              card.setAttribute("aria-pressed", String(pane.id === attached.paneId));
               card.className = `session-item ${pane.id === attached.paneId ? "active" : ""}`;
-              card.innerHTML = `
-                <div class="session-title">${sess.name} / ${pane.title}</div>
-                <div class="session-meta">${pane.id} · ${pane.state} · ${pane.cols}x${pane.rows}</div>
-              `;
+              const title = document.createElement("span");
+              title.className = "session-title";
+              title.textContent = `${sess.name} / ${pane.title}`;
+              const meta = document.createElement("span");
+              meta.className = "session-meta";
+              meta.textContent = `${pane.id} · ${pane.state} · ${pane.cols}x${pane.rows}`;
+              card.append(title, meta);
               card.addEventListener("click", () => attachTarget(pane.id, false));
               sessionListEl.appendChild(card);
             }

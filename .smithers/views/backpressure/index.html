@@ -236,8 +236,23 @@ summary::-webkit-details-marker { display: none }
 .export-link { font-size: 12.5px; font-weight: 600; color: var(--focus); text-decoration: none; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface) }
 .export-link:hover { border-color: var(--focus) }
 .mod-search { width: 100%; max-width: 380px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; margin-bottom: 12px }
-.gauge { cursor: pointer; transition: transform 0.14s ease }
-.gauge:hover { transform: translateY(-2px) }
+button.gauge { border: 0; background: transparent; padding: 4px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tabs button:focus-visible { outline-offset: -3px; }
+.legend { flex-wrap: wrap; gap: 8px 20px; }
+main { overflow-wrap: anywhere; }
+@media (max-width: 540px) {
+  .gauges { gap: 12px; }
+  .mod-search { font-size: 16px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gauge { transition: transform 140ms ease; }
+  .gauge:hover { transform: translateY(-2px); }
+  .tabs button { transition: color 140ms ease, border-color 140ms ease; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gauge-ring .arc { transition: none; }
+}
 [data-theme="dark"] { --bg: #0d1117; --surface: #161b22; --fg: #e6edf3; --muted: #8b949e; --line: #30363d; --focus: #58a6ff; --good-fg: #3fb950; --avg-fg: #f0b429; --poor-fg: #f85149 }
 [data-theme="light"] { --bg: #ffffff; --surface: #f8f9fa; --fg: #1f2328; --muted: #59636e; --line: #d8dee4; --focus: #0969da; --good-fg: #007a3d; --avg-fg: #b25e00; --poor-fg: #c62828 }
 </style>
@@ -399,8 +414,8 @@ function makeGauge(label, score, band) {
   arc.setAttribute("stroke-dashoffset", offset.toFixed(2))
   svg.append(track, arc)
 
-  const ring = el("div", { class: "gauge-ring" }, svg, el("div", { class: "gauge-num" }, String(clamped)))
-  return el("div", { class: `gauge ${band}` }, ring, el("div", { class: "gauge-label" }, label))
+  const ring = el("span", { class: "gauge-ring" }, svg, el("span", { class: "gauge-num" }, String(clamped)))
+  return el("button", { type: "button", class: `gauge ${band}` }, ring, el("span", { class: "gauge-label" }, label))
 }
 
 function fmtBytes(n) {
@@ -451,14 +466,14 @@ function render(report) {
   for (const cat of report.categories || []) {
     const g = makeGauge(cat.title, cat.score, cat.band)
     g.addEventListener("click", () => {
-      for (const b of document.querySelectorAll(".tabs button")) {
-        b.setAttribute("aria-selected", String(b.dataset.tab === "audits"))
-      }
-      for (const panel of document.querySelectorAll(".panel")) {
-        panel.hidden = panel.id !== "panel-audits"
-      }
+      selectPanel("audits")
       const target = document.getElementById(`cat-card-${cat.id}`)
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" })
+      if (target) {
+        target.tabIndex = -1
+        target.focus({ preventScroll: true })
+        const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches
+        target.scrollIntoView({ behavior: reduce ? "instant" : "smooth", block: "start" })
+      }
     })
     gauges.append(g)
   }
@@ -589,17 +604,33 @@ function render(report) {
   )
 }
 
-for (const tabBtn of document.querySelectorAll(".tabs button")) {
-  tabBtn.addEventListener("click", () => {
-    const selected = tabBtn.dataset.tab
-    for (const b of document.querySelectorAll(".tabs button")) {
-      b.setAttribute("aria-selected", String(b.dataset.tab === selected))
-    }
-    for (const panel of document.querySelectorAll(".panel")) {
-      panel.hidden = panel.id !== `panel-${selected}`
-    }
-  })
+const tabs = Array.from(document.querySelectorAll(".tabs button"))
+function selectPanel(selected) {
+  for (const tab of tabs) {
+    const current = tab.dataset.tab === selected
+    tab.setAttribute("aria-selected", String(current))
+    tab.tabIndex = current ? 0 : -1
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !current
+  }
 }
+tabs.forEach((tab, index) => {
+  const panel = document.getElementById(`panel-${tab.dataset.tab}`)
+  tab.id = `tab-${tab.dataset.tab}`
+  tab.setAttribute("aria-controls", panel.id)
+  panel.setAttribute("role", "tabpanel")
+  panel.setAttribute("aria-labelledby", tab.id)
+  panel.tabIndex = 0
+  tab.addEventListener("click", () => selectPanel(tab.dataset.tab))
+  tab.addEventListener("keydown", (event) => {
+    const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key]
+    if (typeof next !== "number") return
+    event.preventDefault()
+    const target = tabs[(next + tabs.length) % tabs.length]
+    selectPanel(target.dataset.tab)
+    target.focus()
+  })
+})
+selectPanel("overview")
 
 function runLiveAudit() {
   if (!port || pending) return

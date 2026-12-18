@@ -142,9 +142,9 @@ function pageShell({ title, description, active, body, prefix = "." }) {
   --muted: #59636e;
   --line: #d0d7de;
   --accent: #0969da;
-  --good: #00aa55;
+  --good: #087343;
   --good-bg: rgba(0, 170, 85, 0.12);
-  --avg: #b25e00;
+  --avg: #8a4900;
   --avg-bg: rgba(255, 164, 0, 0.14);
   --poor: #c62828;
   --poor-bg: rgba(255, 51, 51, 0.14);
@@ -205,7 +205,15 @@ pre code { background: transparent; padding: 0 }
   margin: 18px 0 24px;
   overflow-x: auto;
 }
-.diagram svg { width: 100%; height: auto; display: block }
+.diagram svg { width: 100%; min-width: 42rem; height: auto; display: block }
+main { overflow-wrap: anywhere }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+@media (max-width: 640px) {
+  header.nav { position: static }
+  nav.links { gap: 8px 14px }
+  .search-input { font-size: 16px }
+  main { padding: 24px 16px 48px }
+}
 .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; margin: 0 6px 6px 0 }
 .pill.good { background: var(--good-bg); color: var(--good) }
 .pill.average { background: var(--avg-bg); color: var(--avg) }
