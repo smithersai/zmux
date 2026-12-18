@@ -1,0 +1,102 @@
+name: Publish zmux SDKs
+on:
+  workflow_dispatch:
+    inputs:
+      sdk:
+        description: SDK to package from main
+        required: true
+        type: choice
+        options: [ts, cli-npm, effect]
+      publish:
+        description: Publish the checked archive to npm
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'smithersai/zmux' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.30.1
+      - name: Test and prepare the SDK
+        env:
+          SDK: ${{ inputs.sdk }}
+        run: |
+          set -euo pipefail
+          case "$SDK" in
+            ts) name=@smithers/zmux ;;
+            cli-npm)
+              name=@smithers/zmux-cli
+              (cd sdk/cli-npm && npm test)
+              ;;
+            effect)
+              name=@smithers/zmux-effect
+              (cd sdk/effect && pnpm install --frozen-lockfile --ignore-scripts && pnpm run check && pnpm run build && pnpm test)
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$(node -p "require('./sdk/$SDK/package.json').name")" = "$name"
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/stage"
+          tar -C "sdk/$SDK" --exclude=node_modules -cf - . | tar -C "$RUNNER_TEMP/stage" -xf -
+          if [ "$SDK" = effect ]; then
+            version="$(node -p 'require("./sdk/ts/package.json").version')"
+            (cd "$RUNNER_TEMP/stage" && npm pkg set "dependencies.@smithers/zmux=$version")
+          fi
+          cd "$RUNNER_TEMP/stage"
+          archive="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/release")"
+          tar -xOf "$RUNNER_TEMP/release/$archive" package/package.json > packed.json
+          node -e 'const m = require("./packed.json"); if (m.private || !m.version || Object.values(m.dependencies || {}).some(d => /^(file|workspace|link):/.test(d))) process.exit(1)'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+      - name: Publish the exact archive through GitHub OIDC
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK: ${{ inputs.sdk }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          archives=(*.tgz)
+          test "${#archives[@]}" = 1
+          if [ "$SDK" = effect ]; then
+            tar -xOf "./${archives[0]}" package/package.json > packed.json
+            version="$(node -p 'require("./packed.json").dependencies["@smithers/zmux"]')"
+            test "$(npm view "@smithers/zmux@$version" version)" = "$version"
+          fi
+          npm publish "./${archives[0]}" --access public --provenance --ignore-scripts
