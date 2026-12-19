@@ -1,6 +1,26 @@
 # zmux
 
-A headless, zero-dependency PTY session multiplexer and terminal intelligence daemon written in Zig. A long-lived daemon (`zmuxd`) owns the mux tree, PTY child processes, bounded scrollback ring buffers, and a pure-Zig VT100/xterm/OSC terminal state engine. Clients attach over a UNIX-domain JSON-RPC 2.0 socket through the unified `zmux` CLI, built-in `zmux mcp` server, official TypeScript and Python SDKs, the authenticated `zmux-ws` web bridge, or the embeddable `libzmux` C99 ABI.
+<pre align="center">
+███████╗███╗   ███╗██╗████████╗██╗  ██╗███████╗██████╗ ███████╗
+██╔════╝████╗ ████║██║╚══██╔══╝██║  ██║██╔════╝██╔══██╗██╔════╝
+███████╗██╔████╔██║██║   ██║   ███████║█████╗  ██████╔╝███████╗
+╚════██║██║╚██╔╝██║██║   ██║   ██╔══██║██╔══╝  ██╔══██╗╚════██║
+███████║██║ ╚═╝ ██║██║   ██║   ██║  ██║███████╗██║  ██║███████║
+╚══════╝╚═╝     ╚═╝╚═╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚══════╝
+</pre>
+
+<p align="center"><strong>Keep terminal sessions running while people and agents disconnect and reattach.</strong></p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#protocol">Protocol</a> ·
+  <a href="#security">Security</a>
+</p>
+
+## Overview
+
+`zmux` is a headless PTY multiplexer written in Zig with no runtime dependencies. An agent can start a command, disconnect, and inspect the terminal screen and scrollback when it returns. A long-lived daemon (`zmuxd`) owns the mux tree, PTY child processes, bounded scrollback ring buffers, and a pure-Zig VT100/xterm/OSC terminal state engine. Clients attach over a UNIX-domain JSON-RPC 2.0 socket through the unified `zmux` CLI, built-in `zmux mcp` server, official TypeScript and Python SDKs, the authenticated `zmux-ws` web bridge, or the embeddable `libzmux` C99 ABI.
 
 `zmux` is the PTY session backbone of the [Smithers ecosystem](https://smithers.sh) ([`smithersai/smithers`](https://github.com/smithersai/smithers)), powering both Smithers interactive agent sessions and [`claude-p`](https://github.com/smithersai/claude-p)'s in-process Claude Code driver. It also works completely standalone for any application that needs persistent, inspectable terminal sessions without depending on `tmux(1)`: native desktop apps, web terminals (`xterm.js`), coding agents (Claude Code, Codex, MCP hosts), SSH workflows, and CI fixtures all attach to the same daemon model.
 
