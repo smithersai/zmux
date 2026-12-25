@@ -34,6 +34,9 @@ pub const DeltaTail = struct {
     truncated: bool,
 };
 
+/// Longest unfinished escape sequence carried into a screen restore.
+const partial_sequence_max = 128 * 1024;
+
 /// ANSI restore bytes and the scrollback offset of the last byte they include.
 pub const AnsiRestorePoint = struct {
     bytes: []u8,
@@ -216,10 +219,17 @@ pub fn ansiRestorePoint(self: *NativeSession, allocator: Allocator) !AnsiRestore
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     assert(self.vt.rows() >= 1 and self.vt.cols() >= 1);
-    return .{
-        .bytes = try vt_mod.renderAnsiRestore(&self.vt, allocator),
-        .end_offset = self.scrollback.endOffset(),
-    };
+    const end_offset = self.scrollback.endOffset();
+    const screen = try vt_mod.renderAnsiRestore(&self.vt, allocator);
+    // Live output continues at `end_offset`. If that is inside a sequence, the
+    // client needs its first bytes too, or the rest would print as text.
+    const partial_len = self.vt.parser.partial_len;
+    if (partial_len == 0 or partial_len > @min(partial_sequence_max, self.scrollback.len))
+        return .{ .bytes = screen, .end_offset = end_offset };
+    defer allocator.free(screen);
+    const partial = try self.scrollback.view().copyRange(allocator, self.scrollback.len - partial_len);
+    defer allocator.free(partial);
+    return .{ .bytes = try std.mem.concat(allocator, u8, &.{ screen, partial }), .end_offset = end_offset };
 }
 
 /// Copy retained scrollback bytes from `from_offset` up to `endOffset`, bounded by
@@ -437,4 +447,27 @@ test "NativeSession emits all four OSC callbacks, tracks semantic status, and se
 
     native.terminate();
     try std.testing.expectEqual(SemanticStatus.exited, native.semanticStatus());
+}
+
+test "ansiRestorePoint carries the start of a sequence the pane has not finished" {
+    const harness = @import("harness.zig");
+    if (!harness.supported_os) return error.SkipZigTest;
+    const sys = @import("../sys.zig");
+    const allocator = std.testing.allocator;
+    const native = try NativeSession.create(allocator, std.testing.io, .{
+        .id = "restore-partial-test",
+        .shell = "/bin/sh",
+        .env = &.{ "HOME=/nonexistent", "PS1=$ " },
+    });
+    defer native.destroy();
+    try native.send("printf 'A\\033[3'; sleep 30", true);
+    const deadline = sys.monotonicMs() + 5_000;
+    while (sys.monotonicMs() < deadline) : (sys.sleepMs(20)) {
+        const point = try native.ansiRestorePoint(allocator);
+        defer allocator.free(point.bytes);
+        if (!std.mem.endsWith(u8, point.bytes, "\x1b[3")) continue;
+        try std.testing.expectEqual(native.scrollbackEndOffset(), point.end_offset);
+        return;
+    }
+    return error.PartialSequenceMissing;
 }

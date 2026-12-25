@@ -70,6 +70,8 @@ pub const Parser = struct {
     osc_overflow: bool = false,
     esc_pending: bool = false,
     oom_drops: u64 = 0,
+    /// Bytes consumed so far of an unfinished sequence or UTF-8 character.
+    partial_len: u32 = 0,
 
     /// Release the lazily grown OSC buffer.
     pub fn deinit(self: *Parser, allocator: Allocator) void {
@@ -88,7 +90,13 @@ pub const Parser = struct {
         self.osc_buf.clearRetainingCapacity();
         self.osc_overflow = false;
         self.esc_pending = false;
-        assert(self.state == .ground and self.utf8_expected == 0);
+        self.partial_len = 0;
+        assert(self.atGround());
+    }
+
+    /// True when no escape sequence or UTF-8 character is in progress.
+    pub fn atGround(self: *const Parser) bool {
+        return self.state == .ground and self.utf8_expected == 0;
     }
 
     /// Feed an arbitrary byte slice into the parser, invoking `handler` callbacks:
@@ -104,6 +112,14 @@ pub const Parser = struct {
                 if (i >= bytes.len) break;
             }
             self.step(allocator, bytes[i], handler);
+            self.partial_len = if (self.atGround())
+                0
+            else if (self.state == .ground)
+                self.utf8_len
+            else if (self.state == .escape and bytes[i] == 0x1B)
+                1
+            else
+                self.partial_len +| 1;
             i += 1;
         }
         assert(self.utf8_len <= self.utf8_expected);
@@ -504,4 +520,32 @@ test "Parser handles ESC intermediates, CAN abort, and malformed UTF-8" {
     try std.testing.expectEqual(@as(u8, '('), sink.last_inter);
     try std.testing.expectEqual(@as(u8, 'B'), sink.last_esc_final);
     try std.testing.expectEqual(@as(usize, 3), sink.prints); // 0xFFFD, 0xFFFD, '!'
+}
+
+test "partial sequence length covers only the unfinished bytes" {
+    const Sink = struct {
+        pub fn print(_: *@This(), _: u21) void {}
+        pub fn execute(_: *@This(), _: u8) void {}
+        pub fn escDispatch(_: *@This(), _: []const u8, _: u8) void {}
+        pub fn csiDispatch(_: *@This(), _: CsiEvent) void {}
+        pub fn oscDispatch(_: *@This(), _: []const u8) void {}
+    };
+    const cases = [_]struct { input: []const u8, partial: u32 }{
+        .{ .input = "text\x1b[1m", .partial = 0 },
+        .{ .input = "text\x1b[38;5", .partial = 6 },
+        .{ .input = "\x1b[38;5\x1b[3", .partial = 3 },
+        .{ .input = "\x1b]2;title", .partial = 9 },
+        .{ .input = "\x1b]2;title\x1b", .partial = 10 },
+        .{ .input = "\x1b]2;title\x1b\\", .partial = 0 },
+        .{ .input = "a\xe2\x82", .partial = 2 },
+        .{ .input = "a\xe2\x82\xe2", .partial = 1 },
+        .{ .input = "a\xe2\x82\xac", .partial = 0 },
+    };
+    for (cases) |case| {
+        var parser: Parser = .{};
+        defer parser.deinit(std.testing.allocator);
+        var sink: Sink = .{};
+        parser.feed(std.testing.allocator, case.input, &sink);
+        try std.testing.expectEqual(case.partial, parser.partial_len);
+    }
 }

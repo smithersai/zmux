@@ -167,10 +167,10 @@ When using `zmux` via a shell tool (pure Skill mode), pass `--json` on any verb 
 | `zmux close <id>` | `--json` | Close one pane (falls back to `session.terminate` on v0.4.0 daemons) |
 | `zmux kill <id>` | `--json` | Terminate a session (`SIGHUP`+`SIGCONT` -> `SIGTERM` after 100 ms -> `SIGKILL`) |
 | `zmux rename <id> <name>` | `--json` | Rename a session |
-| `zmux record <id> <action>` | `<action>`: `start\|stop\|export\|status`, `--out FILE` | Manage asciicast v2 `.cast` recording for a pane (`start --out session.cast`, `status`, `stop`) |
+| `zmux record <id> <action>` | `<action>`: `start\|stop\|status`, `--out FILE` | Manage asciicast v2 `.cast` recording for a pane (`start --out session.cast`, `status`, `stop`). The CLI also parses `export`, but the daemon rejects it |
 | `zmux events` | `--panes a,b` (default `*`) | Subscribe via `events.subscribe` and stream live NDJSON notifications (`pane_output`, OSC changes, exits) |
-| `zmux [attach] <name>` | `--no-create`, `--command CMD`, `--detach-key KEY` (default `ctrl-\`), `--readonly`, `--replay raw\|vt` | Interactive attach (`--replay vt` restores full-screen TUI state losslessly) |
-| `zmux ssh <host> [name]` | `--remote-socket PATH`, `--ssh-opt OPT` (up to 16), `--detach-key KEY`, `--readonly` | Forward a remote `zmuxd` UNIX socket over SSH with automatic reconnect (up to 8 attempts, backoff 250 ms to 8000 ms) and `resumeFromOffset` recovery |
+| `zmux [attach] <name>` | `--no-create`, `--command CMD`, `--detach-key KEY` (default `ctrl-\`), `--readonly`, `--replay raw\|vt` | Interactive attach (`--replay vt` restores full-screen TUI state losslessly). With piped stdin, it sends the input and exits once the pane has been quiet for 2 seconds. `--readonly` ignores piped stdin and follows until the session ends |
+| `zmux ssh <host> [name]` | `--remote-socket PATH`, `--ssh-opt OPT` (up to 16), `--detach-key KEY`, `--readonly` | Forward a remote `zmuxd` UNIX socket over SSH with automatic reconnect (up to 8 attempts, backoff 250 ms to 8000 ms) and `resumeFromOffset` recovery. Requires a running remote `zmuxd` and never starts one. The default remote socket is `/tmp/zmux-remote.sock` |
 | `zmux mcp` | `--socket PATH`, `--no-spawn` | Start the built-in stdio MCP server |
 | `zmux doctor` | `--socket PATH`, `--json` | Inspect CLI version, socket path length, parent dir mode and ownership, `zmuxd` binary discovery, and live `daemon.ping` telemetry without spawning a daemon |
 | `zmux daemon [args...]` | Forwarded to `zmuxd`: `--socket PATH`, `--idle-seconds SECONDS`, `--log-level error\|warn\|info\|debug` | Exec sibling `zmuxd` directly |
