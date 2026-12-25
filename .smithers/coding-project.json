@@ -49,6 +49,7 @@
         "src/foreground/darwin.zig",
         "src/sys.zig",
         "src/native.zig",
+        "src/native/wait.zig",
         "src/native/control.zig"
       ],
       "related": [
