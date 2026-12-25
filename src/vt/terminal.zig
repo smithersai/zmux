@@ -102,13 +102,22 @@ pub const Terminal = struct {
         const copy_tabs = @min(self.tab_stops.len, next_tabs.len);
         @memcpy(next_tabs[0..copy_tabs], self.tab_stops[0..copy_tabs]);
 
-        var dummy_cur: Cursor = .{};
         if (self.modes.alt_screen) {
-            self.primary.applyResize(p_bufs, &dummy_cur);
+            // The hidden primary screen follows the cursor it will be restored
+            // to, so shrinking archives its top rows instead of cutting off
+            // the most recent ones.
+            const saved = &self.cur.saved_primary;
+            var primary_cur: Cursor = .{ .row = saved.row, .col = saved.col, .pending_wrap = saved.pending_wrap };
+            primary_cur.clamp(self.primary.rows, self.primary.cols);
+            self.primary.applyResize(p_bufs, &primary_cur);
+            saved.row = primary_cur.row;
+            saved.col = primary_cur.col;
+            saved.pending_wrap = primary_cur.pending_wrap;
             self.alt.applyResize(a_bufs, &self.cur);
         } else {
+            var alt_cur: Cursor = .{};
             self.primary.applyResize(p_bufs, &self.cur);
-            self.alt.applyResize(a_bufs, &dummy_cur);
+            self.alt.applyResize(a_bufs, &alt_cur);
         }
         self.allocator.free(self.tab_stops);
         self.tab_stops = next_tabs;
@@ -369,7 +378,7 @@ pub const Terminal = struct {
     fn moveUp(self: *Terminal, n: u16) void {
         const g = self.activeGrid();
         const top = if (self.cur.row >= g.scroll_top) g.scroll_top else 0;
-        self.cur.row = if (self.cur.row > top + n) self.cur.row - n else top;
+        self.cur.row = @max(self.cur.row -| n, top);
         self.cur.pending_wrap = false;
     }
 
@@ -548,4 +557,80 @@ test "Terminal resize is atomic under OOM and preserves content" {
         try std.testing.expectEqual(@as(u16, 3), oom_term.alt.rows);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "Terminal CUU and CPL clamp at the scroll margin for saturated counts" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 6, .cols = 8 });
+    defer term.deinit();
+
+    // Rows 3..5 (1-based) scroll. A count beyond u16 saturates in the parser.
+    term.feed("\x1b[3;5r\x1b[5;4H\x1b[99999A");
+    try std.testing.expectEqual(@as(u16, 2), term.cursor().row);
+    try std.testing.expectEqual(@as(u16, 3), term.cursor().col);
+    term.feed("\x1b[5;4H\x1b[65535F");
+    try std.testing.expectEqual(@as(u16, 2), term.cursor().row);
+    try std.testing.expectEqual(@as(u16, 0), term.cursor().col);
+    // One short of the margin, exactly at it, and above the region.
+    term.feed("\x1b[5;1H\x1b[1A");
+    try std.testing.expectEqual(@as(u16, 3), term.cursor().row);
+    term.feed("\x1b[1A\x1b[1A");
+    try std.testing.expectEqual(@as(u16, 2), term.cursor().row);
+    term.feed("\x1b[2;1H\x1b[65535A");
+    try std.testing.expectEqual(@as(u16, 0), term.cursor().row);
+}
+
+test "Terminal ICH, DCH, and insert mode keep neighbouring wide glyphs whole" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = 10 });
+    defer term.deinit();
+
+    term.feed("a中b\x1b[1;2H\x1b[@");
+    term.feed("\x1b[2;1Ha中b\x1b[2;1H\x1b[P");
+    term.feed("\x1b[3;1Ha中b\x1b[3;2H\x1b[4hXY\x1b[4l");
+    const txt = try term.plainText(std.testing.allocator, .{});
+    defer std.testing.allocator.free(txt);
+    try std.testing.expectEqualStrings("a 中b\n中b\naXY中b", txt);
+}
+
+test "Terminal resize inside the alt screen keeps the newest primary rows" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 5, .cols = 10 });
+    defer term.deinit();
+
+    term.feed("r0\r\nr1\r\nr2\r\nr3\r\n$ vim\x1b[?1049hfile");
+    try term.resize(2, 10);
+    term.feed("\x1b[?1049l");
+
+    const screen = try term.plainText(std.testing.allocator, .{});
+    defer std.testing.allocator.free(screen);
+    try std.testing.expectEqualStrings("r3\n$ vim", screen);
+    try std.testing.expectEqual(@as(u16, 1), term.cursor().row);
+    try std.testing.expectEqual(@as(u16, 5), term.cursor().col);
+
+    const history = try term.plainText(std.testing.allocator, .{ .include_scrollback = 8 });
+    defer std.testing.allocator.free(history);
+    try std.testing.expectEqualStrings("r0\nr1\nr2\nr3\n$ vim", history);
+
+    // A saved cursor from a taller screen must not index past a shorter one.
+    term.feed("\x1b[?1049h");
+    try term.resize(1, 4);
+    try term.resize(4, 10);
+    term.feed("\x1b[?1049l");
+    try std.testing.expect(term.cursor().row < 4);
+}
+
+test "Terminal widening the screen cancels a deferred wrap" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 2, .cols = 4 });
+    defer term.deinit();
+
+    term.feed("abcd");
+    try std.testing.expect(term.cursor().pending_wrap);
+    try term.resize(2, 6);
+    term.feed("ef");
+    const txt = try term.plainText(std.testing.allocator, .{});
+    defer std.testing.allocator.free(txt);
+    try std.testing.expectEqualStrings("abcdef", txt);
+
+    // Same width: the wrap still happens on the next glyph.
+    try term.resize(3, 6);
+    term.feed("g");
+    try std.testing.expectEqual(@as(u21, 'g'), term.activeGrid().cellAt(1, 0).cp);
 }
