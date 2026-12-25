@@ -24,4 +24,5 @@ Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write`
 
 - Never weaken tests, drop requirements, or silently alter the v0.4.0 D1-D6 JSON-RPC wire contract or the Zig embedding API consumed by [`claude-p`](https://github.com/smithersai/claude-p) and [Smithers](https://github.com/smithersai/smithers).
 - Keep public user-facing copy in `.smithers/home.json`, docs, and wiki free of semicolons and em dashes.
-- Person-only actions (`pull/merge`, `issue/triage`, `todo/commit`, `secrets/write`) remain strictly human-only.
+- Person-only actions (`issue/triage`, `todo/commit`, `secrets/write`) remain strictly human-only.
+- When a maintainer authorizes a GitHub PR merge, verify the head and base, respect required reviews and checks, and merge through GitHub without bypassing protections. Confirm the change on remote main.

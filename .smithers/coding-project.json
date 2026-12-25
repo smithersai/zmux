@@ -49,6 +49,7 @@
         "src/foreground/darwin.zig",
         "src/sys.zig",
         "src/native.zig",
+        "src/native/wait.zig",
         "src/native/control.zig"
       ],
       "related": [
@@ -199,6 +200,8 @@
       "inputs": [
         "src/vt.zig",
         "src/vt/terminal.zig",
+        "src/native/screen.zig",
+        "src/server/rpc_screen.zig",
         "src/vt/osc.zig",
         "src/reactor.zig",
         "src/reactor/kqueue.zig",

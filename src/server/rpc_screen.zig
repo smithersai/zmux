@@ -445,3 +445,107 @@ test "RPC: session.screen, formatted session.capture, client.attach replay/resum
     defer notif.deinit();
     try std.testing.expectEqualStrings("pushed-title", notif.value.object.get("params").?.object.get("title").?.string);
 }
+
+/// Expect one cell row per entry of `lines`, carrying the same text.
+fn expectCellRowsMatchLines(cells: []const Value, lines: []const Value) !void {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(lines.len, cells.len);
+    for (cells, lines) |row, line| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        for (row.array.items) |cell| try text.appendSlice(allocator, cell.object.get("char").?.string);
+        try std.testing.expectEqualStrings(line.string, std.mem.trimEnd(u8, text.items, " "));
+    }
+}
+
+test "RPC: cells with scrollback survive trimmed, full, wide, and resized rows" {
+    const builtin = @import("builtin");
+    if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const fuzz_hooks = @import("fuzz_hooks.zig").fuzz_hooks;
+    const ts = @import("test_support.zig");
+
+    var server = try fuzz_hooks.initInMemoryServer(std.testing.allocator, ts.test_io);
+    defer fuzz_hooks.deinitInMemoryServer(&server);
+    var client = try ts.TestClient.start(&server);
+    defer client.stop();
+
+    try client.send("{\"id\":1,\"method\":\"session.create\",\"params\":{\"shell\":\"/bin/sh\"," ++
+        "\"command\":\"printf '\\\\nab\\\\nabcdefghij\\\\n界界界界界\\\\n\\\\n\\\\nDONE'; exec cat\"," ++
+        "\"rows\":2,\"cols\":10}}\n");
+    var created = try client.response(1);
+    defer created.deinit();
+    const pane_id = (try ts.resultOf(&created)).get("paneId").?.string;
+    try client.sendFmt("{{\"id\":2,\"method\":\"pane.wait\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"pattern\":\"DONE\",\"timeoutMs\":5000}}}}\n", .{pane_id});
+    var waited = try client.response(2);
+    defer waited.deinit();
+    try std.testing.expect((try ts.resultOf(&waited)).get("matched").?.bool);
+
+    for ([_]u16{ 10, 5, 20 }) |cols| {
+        try client.sendFmt("{{\"id\":3,\"method\":\"session.resize\",\"params\":{{\"sessionId\":\"{s}\"," ++
+            "\"rows\":2,\"cols\":{d}}}}}\n", .{ pane_id, cols });
+        var resized = try client.response(3);
+        defer resized.deinit();
+        _ = try ts.resultOf(&resized);
+
+        try client.sendFmt("{{\"id\":4,\"method\":\"session.screen\",\"params\":{{\"paneId\":\"{s}\"," ++
+            "\"includeCells\":true,\"includeScrollback\":10}}}}\n", .{pane_id});
+        var screen = try client.response(4);
+        defer screen.deinit();
+        const snapshot = try ts.resultOf(&screen);
+        const lines = snapshot.get("lines").?.array.items;
+        try std.testing.expect(lines.len > 2);
+        try std.testing.expectEqualStrings("abcdefghij", lines[2].string);
+        try std.testing.expectEqualStrings("界界界界界", lines[3].string);
+        try expectCellRowsMatchLines(snapshot.get("cells").?.array.items, lines);
+
+        try client.sendFmt("{{\"id\":5,\"method\":\"session.capture\",\"params\":{{\"sessionId\":\"{s}\"," ++
+            "\"format\":\"cells\",\"lines\":10}}}}\n", .{pane_id});
+        var capture = try client.response(5);
+        defer capture.deinit();
+        try expectCellRowsMatchLines((try ts.resultOf(&capture)).get("cells").?.array.items, lines);
+    }
+}
+
+test "RPC: oversized cells with scrollback return LimitExceeded and keep serving" {
+    const builtin = @import("builtin");
+    if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+    const fuzz_hooks = @import("fuzz_hooks.zig").fuzz_hooks;
+    const ts = @import("test_support.zig");
+
+    var server = try fuzz_hooks.initInMemoryServer(std.testing.allocator, ts.test_io);
+    defer fuzz_hooks.deinitInMemoryServer(&server);
+    var client = try ts.TestClient.start(&server);
+    defer client.stop();
+
+    // 300 rows of 511 cells exceed the response cap and are one cell short of the pane width.
+    try client.send("{\"id\":1,\"method\":\"session.create\",\"params\":{\"shell\":\"/bin/sh\"," ++
+        "\"command\":\"i=0; while [ $i -lt 300 ]; do printf '%0511d\\\\n' 7; i=$((i+1)); done; " ++
+        "printf DONE; exec cat\",\"rows\":2,\"cols\":512}}\n");
+    var created = try client.response(1);
+    defer created.deinit();
+    const pane_id = (try ts.resultOf(&created)).get("paneId").?.string;
+    try client.sendFmt("{{\"id\":2,\"method\":\"pane.wait\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"pattern\":\"DONE\",\"timeoutMs\":5000}}}}\n", .{pane_id});
+    var waited = try client.response(2);
+    defer waited.deinit();
+    try std.testing.expect((try ts.resultOf(&waited)).get("matched").?.bool);
+
+    try client.sendFmt("{{\"id\":3,\"method\":\"session.screen\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"includeCells\":true,\"includeScrollback\":300}}}}\n", .{pane_id});
+    var screen = try client.response(3);
+    defer screen.deinit();
+    try ts.expectRpcError(&screen, -32000, "limit", "LimitExceeded");
+
+    try client.sendFmt("{{\"id\":4,\"method\":\"session.capture\",\"params\":{{\"sessionId\":\"{s}\"," ++
+        "\"format\":\"cells\",\"lines\":300}}}}\n", .{pane_id});
+    var capture = try client.response(4);
+    defer capture.deinit();
+    try ts.expectRpcError(&capture, -32000, "limit", "LimitExceeded");
+
+    try client.sendFmt("{{\"id\":5,\"method\":\"session.screen\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"includeCells\":true,\"includeScrollback\":2}}}}\n", .{pane_id});
+    var small = try client.response(5);
+    defer small.deinit();
+    try std.testing.expectEqual(@as(usize, 4), (try ts.resultOf(&small)).get("cells").?.array.items.len);
+}
