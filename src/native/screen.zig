@@ -73,6 +73,7 @@ pub fn screenJson(self: *NativeSession, allocator: Allocator, opts: ScreenJsonOp
 }
 
 /// Serialize the styled OpenRPC cell matrix for `include_scrollback` + visible rows.
+/// Scrollback rows keep the width they were stored with. Visible rows have `cols` cells.
 pub fn cellsJson(self: *NativeSession, allocator: Allocator, include_scrollback: usize) ![]u8 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
@@ -176,7 +177,9 @@ fn writeOpenRpcCells(
     for (0..total) |idx| {
         if (idx > 0) try w.writeByte(',');
         const row = gridLineAt(g, sb_take, idx);
-        assert(row.len == g.cols);
+        // Scrollback rows are trimmed on push and never reflowed by a resize, so
+        // only viewport rows are guaranteed to match the current width.
+        assert(idx < sb_take or row.len == g.cols);
         try w.writeByte('[');
         for (row, 0..) |cell, c_idx| {
             if (c_idx > 0) try w.writeByte(',');
@@ -271,6 +274,57 @@ fn writeRowJsonChars(row: []const vt_mod.Cell, w: *std.Io.Writer) !void {
 
 fn boolStr(v: bool) []const u8 {
     return if (v) "true" else "false";
+}
+
+/// Expect `writeOpenRpcCells` rows to match the plain text of the same grid lines.
+fn expectCellsMatchLines(g: *const vt_mod.grid.Grid) !void {
+    const allocator = std.testing.allocator;
+    const sb = g.scrollbackCount();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try writeOpenRpcCells(g, sb, sb + g.rows, &out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+    defer parsed.deinit();
+    const rows = parsed.value.array.items;
+    try std.testing.expectEqual(sb + g.rows, rows.len);
+
+    for (rows, 0..) |row, idx| {
+        const line = gridLineAt(g, sb, idx);
+        const cells = row.array.items;
+        try std.testing.expectEqual(line.len, cells.len);
+        if (idx >= sb) try std.testing.expectEqual(@as(usize, g.cols), cells.len);
+        for (cells, line, 0..) |cell, src, col| {
+            const width = cell.object.get("width").?.integer;
+            try std.testing.expectEqual(@as(i64, src.width), width);
+            var buf: [4]u8 = undefined;
+            const n = if (width == 0) 0 else try std.unicode.utf8Encode(src.cp, &buf);
+            try std.testing.expectEqualStrings(buf[0..n], cell.object.get("char").?.string);
+            // A wide lead and its continuation are never separated.
+            const next_is_tail = col + 1 < cells.len and cells[col + 1].object.get("width").?.integer == 0;
+            try std.testing.expectEqual(width == 2, next_is_tail);
+        }
+    }
+}
+
+test "cells keep scrollback rows of any width across narrowing and widening" {
+    for ([_]u16{ 8, 5, 4, 1, 13 }) |cols| {
+        var term = try vt_mod.Terminal.init(std.testing.allocator, .{ .rows = 2, .cols = 8 });
+        defer term.deinit();
+        // Empty, trimmed, full, full wide, and styled-blank rows scroll off.
+        term.feed("\r\nab\r\nabcdefgh\r\n\u{754c}\u{754c}\u{754c}\u{754c}\r\n\x1b[41m   \x1b[0m\r\n");
+        // A wide character straddles column 5 while it is still in the viewport.
+        term.feed("\r\n\u{754c}\u{754c}\u{754c}\u{754c}");
+        try term.resize(2, cols);
+        term.feed("\r\nx\r\n");
+
+        const g = term.activeGrid();
+        const expected = [_]usize{ 0, 2, 8, 8, 3 };
+        try std.testing.expect(g.scrollbackCount() > expected.len);
+        for (expected, 0..) |len, idx| {
+            try std.testing.expectEqual(len, g.scrollbackLine(idx).len);
+        }
+        try expectCellsMatchLines(g);
+    }
 }
 
 test "screenJson and cellsJson emit OpenRPC ScreenSnapshot fields, styles, and resize" {
