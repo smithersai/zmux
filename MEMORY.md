@@ -135,13 +135,13 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/sys/private.zig` | close×15, create×6, fork×1, join×18, open×3, openat×1, spawn×2, waitpid×1 | `ee5ac5ff3ba3daffcf4bcc68dae7e1a64edd2fdff4dda1557db983a7af0539d5` |
 | `src/sys/socket.zig` | accept×2, accept4×1, close×16, create×2, join×2, pipe×1, socket×1, socketPair×2, socketpair×1, unixStreamSocket×5 | `e5bd63d406c03984b49d728d8a123aa314f54edff1770d07eb7b2386d2c936b7` |
 | `src/sys.zig` | close×3, execve×2, fork×2, kill×4, pidfd_open×1, pipe×1, waitpid×2 | `eef6a966d4c3579bdf286ba12675fc025a4450facf7fd512311b84871c7faa0d` |
-| `src/vt/grid.zig` | alloc×4, deinit×3, free×9, resize×1 | `4521eac50fa5a0d2af81b61bc4f1f6855262e01a861c3742903cc2c5cec2f7ff` |
+| `src/vt/grid.zig` | alloc×4, deinit×10, free×9, resize×1 | `78e072bb187e1dade49ccc7a6219d4f75024263e6cfa684d28f9796cc7671d1b` |
 | `src/vt/modes.zig` | none | `9dfeaad57d6865694654a2d255a8663e8f97afc951ec48cc1beb5e6722408257` |
 | `src/vt/osc.zig` | alloc×1, deinit×3, free×3 | `914f83400f63687b47686eb57a75991e4dbafba85e131f52267fbbd9ed9417ea` |
 | `src/vt/parser.zig` | append×2, deinit×6 | `97222a9381e7d20b61d7c71955ae798bbabacea2e47235cf8a529bb986bc7ff6` |
 | `src/vt/scrollback.zig` | alloc×2, deinit×3, free×3 | `5877bc58dd1c0f841867878c53550b6ce885d13ab3760b8d35dff74065678f62` |
-| `src/vt/snapshot.zig` | append×2, appendSlice×1, deinit×8, free×3, toOwnedSlice×2 | `5e3aef12a47bcfc6ffd741a647b25d7e4ae02147b8a8d4a1cd5f2569fa11bf14` |
+| `src/vt/snapshot.zig` | append×2, appendSlice×1, deinit×12, free×5, toOwnedSlice×2 | `3c97c12b60e8489d6e3019ed6e43f33de39a8843764fb9d166678285587ab96a` |
 | `src/vt/style.zig` | none | `806090510eb6421f5d4bb68b45c785c7b4e607cfe74a713ea8297c98206c3e92` |
-| `src/vt/terminal.zig` | alloc×1, deinit×13, free×6, resize×2 | `e86a682db0aa3feac4929c589b93352767c3f33889b1be2ba5859e06f1c59a08` |
+| `src/vt/terminal.zig` | alloc×1, deinit×17, free×10, resize×7 | `05e5ab8ef0de8fc18e173931944e22883332f64e7d7f7336e1771403ee66460d` |
 | `src/vt.zig` | deinit×14, free×10 | `8408aaa065df9de2c13f4286465c43d0b0c82c342006b733171b7e5a33b49d1c` |
 <!-- inventory ends -->
