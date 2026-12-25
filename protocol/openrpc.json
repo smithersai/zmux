@@ -887,7 +887,7 @@
         },
         {
           "name": "includeCells",
-          "description": "Include styled cell matrix for the visible viewport",
+          "description": "Include styled cell matrix for the requested scrollback and visible viewport",
           "required": false,
           "schema": { "type": "boolean", "default": false }
         },
@@ -2277,6 +2277,7 @@
           },
           "cells": {
             "type": "array",
+            "description": "One row per entry in lines. Visible rows have cols cells. Scrollback rows keep the width they were stored with, so they may be shorter (even empty) or longer than cols.",
             "items": {
               "type": "array",
               "items": { "$ref": "#/components/schemas/TerminalCell" }
