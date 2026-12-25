@@ -222,3 +222,25 @@ test "writer batches keep drop notices first and coalesce frames in order" {
     connection.close();
     try std.testing.expectEqual(@as(usize, 0), connection.takeQueuedBatch(&batch));
 }
+
+test "a drop notice that cannot be allocated closes the connection" {
+    for ([_]bool{ true, false }) |batched| {
+        const sockets = try sys.socketPair();
+        defer sys.close(sockets[1]);
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var connection = try ClientConnection.create(failing.allocator(), test_io, sockets[0], null);
+        defer connection.release();
+
+        var pane_id = "pane-a".*;
+        try connection.recordDropLocked(.{ .pane_id = &pane_id, .data_len = 4, .end_offset = 4 });
+        failing.fail_index = failing.alloc_index;
+
+        if (batched) {
+            var batch: [writer_batch_max]*Payload = undefined;
+            try std.testing.expectEqual(@as(usize, 0), connection.takeQueuedBatch(&batch));
+        } else {
+            try std.testing.expectEqual(@as(?*Payload, null), connection.tryTakeQueuedWrite());
+        }
+        try std.testing.expect(connection.isClosed());
+    }
+}

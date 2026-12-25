@@ -7,9 +7,11 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  PACKAGE_VERSION,
   ensureBinary,
   findOnPath,
   getCacheDir,
+  isExecutableFile,
   resolveTarget,
   runCli,
   sha256File,
@@ -98,6 +100,137 @@ test("findOnPath locates native zmux and skips self wrapper symlinks", () => {
       selfRealPaths: [selfTarget],
     });
     assert.equal(onlySelf, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("launcher never re-enters itself through another wrapper on PATH", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-cli-reentry-"));
+  try {
+    const pkgDir = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname),
+      "..",
+    );
+    const binEntry = path.join(pkgDir, "bin", "zmux.mjs");
+    const launches = path.join(tmpDir, "launches");
+    const cacheRoot = path.join(tmpDir, "cache");
+    const cacheBin = getCacheDir(PACKAGE_VERSION, {
+      env: { ZMUX_CACHE_DIR: cacheRoot },
+    });
+    fs.mkdirSync(cacheBin, { recursive: true });
+    makeExecutableScript(
+      path.join(cacheBin, "zmux"),
+      'echo "cached:$1:${ZMUX_LAUNCHER_ACTIVE-unset}"',
+    );
+
+    // pnpm-style shell shim. It refuses a 5th launch so a regression fails
+    // instead of spawning forever.
+    const shimDir = path.join(tmpDir, "shim");
+    fs.mkdirSync(shimDir);
+    makeExecutableScript(
+      path.join(shimDir, "zmux"),
+      `echo x >> "${launches}"\n[ "$(wc -l < "${launches}")" -lt 5 ] || exit 99\nexec "${process.execPath}" "${binEntry}" "$@"`,
+    );
+
+    // A second installed copy of this package (npx next to a global install).
+    const copyDir = path.join(tmpDir, "copy");
+    fs.mkdirSync(copyDir);
+    for (const name of ["bin", "lib", "package.json"]) {
+      fs.cpSync(path.join(pkgDir, name), path.join(copyDir, name), {
+        recursive: true,
+      });
+    }
+    const linkDir = path.join(tmpDir, "link");
+    fs.mkdirSync(linkDir);
+    fs.chmodSync(path.join(copyDir, "bin", "zmux.mjs"), 0o755);
+    fs.symlinkSync(
+      path.join(copyDir, "bin", "zmux.mjs"),
+      path.join(linkDir, "zmux"),
+    );
+
+    const env = { ...process.env, ZMUX_CACHE_DIR: cacheRoot };
+    delete env.ZMUX_BIN;
+    delete env.ZMUX_VERSION;
+    delete env.ZMUX_LAUNCHER_ACTIVE;
+    const systemPath = `/usr/bin${path.delimiter}/bin`;
+    const nodeDir = path.dirname(process.execPath);
+    for (const dirs of [[shimDir], [linkDir, shimDir]]) {
+      fs.writeFileSync(launches, "");
+      const out = execFileSync(process.execPath, [binEntry, "ls"], {
+        env: { ...env, PATH: [...dirs, systemPath, nodeDir].join(path.delimiter) },
+        encoding: "utf8",
+        timeout: 20000,
+      });
+      assert.equal(out.trim(), "cached:ls:unset");
+      const count = fs.readFileSync(launches, "utf8").split("x").length - 1;
+      assert.ok(count <= 1, `shim launched ${count} times`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("findOnPath nativeOnly skips scripts but keeps binaries", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-cli-native-"));
+  try {
+    const scriptDir = path.join(tmpDir, "script");
+    const nativeDir = path.join(tmpDir, "native");
+    fs.mkdirSync(scriptDir);
+    fs.mkdirSync(nativeDir);
+    makeExecutableScript(path.join(scriptDir, "zmux"), "echo wrapper");
+    const native = path.join(nativeDir, "zmux");
+    fs.symlinkSync(process.execPath, native);
+    const env = { PATH: `${scriptDir}${path.delimiter}${nativeDir}` };
+    assert.equal(
+      findOnPath("zmux", { env, nativeOnly: true }),
+      native,
+    );
+    assert.equal(
+      findOnPath("zmux", { env }),
+      path.join(scriptDir, "zmux"),
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("an install interrupted between binaries is not a cache hit", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-cli-partial-"));
+  try {
+    const stageDir = path.join(tmpDir, "stage");
+    const releaseDir = path.join(tmpDir, "release");
+    const cacheDir = path.join(tmpDir, "cache-bin");
+    fs.mkdirSync(stageDir);
+    fs.mkdirSync(releaseDir);
+    const names = ["zmux", "zmuxd", "zmux-connect"];
+    for (const name of names) {
+      makeExecutableScript(path.join(stageDir, name), `echo ${name}`);
+    }
+    const archiveName = `zmux-${resolveTarget()}.tar.gz`;
+    const archivePath = path.join(releaseDir, archiveName);
+    execFileSync("tar", ["-czf", archivePath, "-C", stageDir, ...names], {
+      stdio: "pipe",
+    });
+    fs.writeFileSync(
+      path.join(releaseDir, "SHA256SUMS"),
+      `${sha256File(archivePath)}  ${archiveName}\n`,
+      "utf8",
+    );
+
+    // A directory in the way of a sibling stops the install part way.
+    const blocker = path.join(cacheDir, "zmuxd");
+    fs.mkdirSync(blocker, { recursive: true });
+    await withStaticServer(releaseDir, async ({ baseUrl }) => {
+      const options = { baseUrl, cacheDir, env: {}, skipPathLookup: true };
+      await assert.rejects(() => ensureBinary(options));
+      fs.rmdirSync(blocker);
+      const retried = await ensureBinary(options);
+      assert.equal(retried.source, "download");
+      for (const name of names) {
+        assert.ok(isExecutableFile(path.join(cacheDir, name)), name);
+      }
+    });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

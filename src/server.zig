@@ -60,7 +60,7 @@ pub const Server = struct {
 
     allocator: Allocator,
     io: std.Io,
-    /// Guards `connections` and `stopping`.
+    /// Guards `connections`, `stopping`, and `published`.
     mutex: std.Io.Mutex = .init,
     /// Orders every mux-client ownership transition: attach (manager attach
     /// plus connection tracking), detach, switch (manager, route, notice),
@@ -72,6 +72,7 @@ pub const Server = struct {
     /// Pinned parent directory of the socket; -1 for an in-memory server.
     socket_dir_fd: posix.fd_t = -1,
     /// True while this server's socket is the one published at `socket_path`.
+    /// Guarded by `mutex` once the server runs.
     published: bool = false,
     listener_fd: posix.fd_t,
     manager: mux.Manager,
@@ -176,9 +177,12 @@ pub const Server = struct {
     }
 
     /// Remove the socket file if it is still the one this server bound.
-    /// Idempotent. The daemon calls it under its start lock so a starting
+    /// Idempotent and safe from any thread: when it returns, the name is gone.
+    /// The daemon holds its start lock for its whole lifetime, so a starting
     /// daemon never observes a half-removed socket.
     pub fn unpublish(self: *Server) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (!self.published) return;
         self.published = false;
         if (self.socket_dir_fd < 0) return;

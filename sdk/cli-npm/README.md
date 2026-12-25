@@ -23,7 +23,7 @@ zmux --version
 On each invocation, the launcher resolves the native `zmux` binary in this order:
 
 1. Explicit `ZMUX_BIN` environment variable if set
-2. An existing native `zmux` executable on `PATH` (skipping this launcher wrapper to avoid recursion)
+2. An existing native `zmux` executable on `PATH` (skipping this launcher wrapper to avoid recursion, a script on `PATH` is followed at most once)
 3. The cached binary under `~/.cache/zmux/bin/<version>/zmux` (or `$ZMUX_CACHE_DIR/bin/<version>/zmux`)
 4. First-run download from GitHub Releases for your host target (`linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64`), verified against `SHA256SUMS` before extraction and atomic installation into the cache directory
 
