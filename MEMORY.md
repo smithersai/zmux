@@ -27,7 +27,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/buffer.zig` | alloc×2, append×16, appendSlice×1, deinit×13, free×17 | `e84590b4e6f0761b56a00741f5e27aedc9bf0fbe91d7067b0809e0df42966934` |
 | `src/c_api/client.zig` | close×6, create×1, deinit×4, destroy×3, dupe×1, free×10, readFrameAllocMaybe×1, socketPair×3, toOwnedSlice×1 | `e50b85f6390e4faed61c921305bd1513752f1b467cd5a9cc2b2aeeada4e034eb` |
 | `src/c_api/scrollback.zig` | append×2, captureLinesAlloc×2, create×4, deinit×1, destroy×3, free×3, malloc×1 | `95a47bf73d58690b27563e8164e30dfb592099a4a9faa39cc732710ba9fa360f` |
-| `src/c_api/vt.zig` | ansiRestoreAlloc×2, create×3, deinit×3, destroy×4, free×6, plainTextAlloc×2, resize×3, screenJsonAlloc×2, toOwnedSlice×1 | `7bb64ec1bd0fc4452da9dadf19c61088e2685f587b4714410cc1d405725a78e4` |
+| `src/c_api/vt.zig` | ansiRestoreAlloc×2, create×3, deinit×3, destroy×4, free×6, plainTextAlloc×2, resize×3, screenJsonAlloc×2, toOwnedSlice×1 | `b480177239ad809281294adfb9dd88437d0a66edcefa237187edebf0fd3c6d75` |
 | `src/c_api.zig` | accept×1, append×1, captureLinesAlloc×1, close×10, create×1, destroy×2, free×4, join×1, socketPair×8, spawn×1, unixStreamSocket×1 | `6a5a8fed2f2a5d9e6935cfbf4ea19cec59246db2771ed256e3612b29465d9b6e` |
 | `src/cli/args.zig` | none | `e816ce66ac742ec98d3d644cddf42e007cb929b4dd88935a5174eae42c3722f1` |
 | `src/cli/args_sub.zig` | none | `ae44e8e1aa28b3b644cb0ba5527180de8b63d817bc5f8c2930aefedb78d10838` |
