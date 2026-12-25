@@ -1,0 +1,13 @@
+{
+  "name": "port-4244-screen-sync",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test test/",
+    "bench": "bun bench/run.ts",
+    "demo": "bun demo/serve.ts"
+  },
+  "devDependencies": {
+    "@xterm/headless": "5.5.0"
+  }
+}
