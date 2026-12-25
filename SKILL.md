@@ -160,7 +160,7 @@ When using `zmux` via a shell tool (pure Skill mode), pass `--json` on any verb 
 | `zmux run <id> [--] <cmd...>` | `--timeout-ms N` (default `30000`), `--json` | Alias `zmux exec`. Execute a shell command inside a live shell pane, print output to stdout, exit 1 on timeout or non-zero status |
 | `zmux screen <id>` | `--format plain\|ansi\|cells\|json`, `--scrollback N` | Read rendered VT screen state (`plain` default). Falls back to `session.capture` on v0.4.0 daemons |
 | `zmux wait <id>` | `--pattern STR`, `--exit`, `--idle-ms N`, `--command-done`, `--timeout-ms N` (default `30000`), `--json` | Block server-side with zero polling until any condition matches. Prints matched reason and exits 1 on timeout |
-| `zmux send <id> [text]` | `--enter`, `--key KEY`, `--stdin` | Send UTF-8 text, a named key, or up to 4 MiB of raw bytes from stdin (`--stdin`) |
+| `zmux send <id> [text]` | `--enter`, `--key KEY`, `--stdin` | Send UTF-8 text, a named key, or up to 4 MiB of raw bytes from stdin (`--stdin`, exits 1 if more input remains) |
 | `zmux capture <id>` | `--lines N` / `-n N` (default `200`), `--follow` / `-f`, `--json` | Alias `zmux tail`. Dump recent scrollback lines or follow live output read-only without affecting pane size |
 | `zmux signal <id> <SIG>` | Signal: `INT`, `TERM`, `KILL`, `HUP`, `STOP`, `CONT`, `WINCH`, `USR1`, `USR2` | Send a POSIX signal to the pane's foreground process group |
 | `zmux split <id>` | `-h` (horizontal), `-v` (vertical, default), `--command CMD` | Split an existing pane and return the new `paneId` |

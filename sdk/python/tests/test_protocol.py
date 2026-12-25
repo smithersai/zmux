@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import socket
 import unittest
+from typing import Any
 
+from zmux.async_client import AsyncZmuxClient
+from zmux.client import ZmuxClient
 from zmux.errors import ErrorCode, ZmuxProtocolError, ZmuxRpcError
 from zmux.protocol import (
     AttachResult,
@@ -348,6 +353,48 @@ class ProtocolParsingTests(unittest.TestCase):
         ex = ExecPaneResult.from_dict({"paneId": "pane-1", "exitCode": 0, "output": "done\n", "timedOut": False})
         self.assertEqual(ex.exit_code, 0)
         self.assertEqual(ex.output, "done\n")
+
+
+class LongPollTimeoutTests(unittest.TestCase):
+    CASES = ((None, 35.0), (1_000, 10.0), (60_000, 65.0))
+
+    def test_sync_wait_and_exec_outlast_the_daemon_timeout(self) -> None:
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        seen: list[float | None] = []
+
+        class Recording(ZmuxClient):
+            def call(self, method: str, params: Any = None, *, timeout: float | None = None) -> Any:
+                seen.append(timeout)
+                return {}
+
+        with Recording(ours, "/tmp/unused.sock", timeout=10.0) as client:
+            for timeout_ms, expected in self.CASES:
+                client.wait_pane("p1", exit=True, timeout_ms=timeout_ms)
+                client.exec_pane("p1", "true", timeout_ms=timeout_ms)
+                self.assertEqual(seen, [expected, expected])
+                seen.clear()
+
+    def test_async_wait_and_exec_outlast_the_daemon_timeout(self) -> None:
+        seen: list[float | None] = []
+
+        class Recording(AsyncZmuxClient):
+            def __init__(self) -> None:
+                self._default_timeout = 10.0
+
+            async def call(self, method: str, params: Any = None, *, timeout: float | None = None) -> Any:
+                seen.append(timeout)
+                return {}
+
+        async def scenario() -> None:
+            client = Recording()
+            for timeout_ms, expected in self.CASES:
+                await client.wait_pane("p1", exit=True, timeout_ms=timeout_ms)
+                await client.exec_pane("p1", "true", timeout_ms=timeout_ms)
+                self.assertEqual(seen, [expected, expected])
+                seen.clear()
+
+        asyncio.run(scenario())
 
 
 class OutputReassemblerTests(unittest.TestCase):

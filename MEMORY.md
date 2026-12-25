@@ -38,8 +38,8 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/cli/mcp_tools.zig` | allocPrint×1, close×2, deinit×11, free×2, initCapacity×2, jsonValueAlloc×1, socketPair×2, toOwnedSlice×2 | `031e0f411d173b8224b869d6e7f2738bdfdfe62214481335792fb7ad27096c73` |
 | `src/cli/rpc.zig` | allocPrint×2, close×15, deinit×7, dup2×4, executablePathAlloc×1, execve×1, fork×2, free×16, join×2, open×1, pipe×1, readLineAlloc×1, readLineAllocTimeout×2, socketPair×2, waitpid×1 | `75e47ed8fbe9e230b1b76271eb51681054b3d3664aaa99ece7e91e00abfb31cf` |
 | `src/cli/ssh.zig` | alloc×1, allocPrint×4, allocSentinel×1, append×2, close×3, deinit×6, dup2×2, dupe×5, fork×1, free×16, kill×2, toOwnedSlice×2, waitpid×3 | `bdbc1bedf6df99f68ada93aad4faa02679ccda2f94688d6e1cd00ab96978e39f` |
-| `src/cli/stream.zig` | allocPrint×2, appendSlice×2, close×6, deinit×13, dupe×1, free×14, pipe×2, socketPair×2, toOwnedSlice×2 | `56e915bf2ff4ae04cb1611742702ea6338f01917254744733669b5a7ffe863dd` |
-| `src/cli/verbs.zig` | allocPrint×1, close×10, deinit×19, free×4, join×1, open×1, pipe×3, socketPair×3 | `60a5236bc8913536654cb6955065fc44cd96aa5f1c38f06646bccf25839cbbe1` |
+| `src/cli/stream.zig` | allocPrint×2, appendSlice×2, close×12, deinit×15, dupe×1, free×14, pipe×4, socketPair×4, toOwnedSlice×2 | `3ef74a3ce6568f63e3a56c7dfbb633a0af98df2e11a86ae1a11e51d6be68c67e` |
+| `src/cli/verbs.zig` | allocPrint×3, close×16, deinit×21, free×7, join×1, open×1, pipe×5, socketPair×5 | `e2860fd2a6272db184660a0e2a2694b3d01c1b977e444dddcfdaa2ffa3d50548` |
 | `src/cli.zig` | alloc×1, allocSentinel×1, executablePathAlloc×1, free×7 | `f1b84bce5f56b1d2a78e35edac9f939dae21699af6e4e4e3b683dc01d76be9ad` |
 | `src/connect/cli.zig` | none | `94e6a788f26e2f36f4d5a44a15ef931cd7e495f2eb11e4ace6e5fb943630fe37` |
 | `src/connect/events.zig` | append×2, deinit×1, dupe×2, free×9 | `502f8c6448bdc25751ba409038029ce2ca79302be0019199d6c8b468741e4656` |
@@ -81,10 +81,10 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/native/harness.zig` | append×1, appendSlice×1, create×1, deinit×6, destroy×4, free×1, join×1, spawn×1, waitpid×1 | `2db6d3ff324ff0344a529748eac6f507918a35263ab8a46dc83597771b7be896` |
 | `src/native/keys.zig` | none | `c830510d8028a5f5ff0743b775522e15364331359105fb9d9cad2a642722d66e` |
 | `src/native/reader.zig` | allocPrint×1, append×1, close×1, deinit×7, destroy×6, detach×1, free×5, join×2, realPathFileAlloc×1, spawn×1 | `1d4755b93ae909c6adf7e7b2cb74bcc80326143257b31164d89ace3a35f83841` |
-| `src/native/recording.zig` | append×1, close×3, create×1, deinit×9, destroy×1, dupe×3, free×9, initCapacity×1, open×1, toOwnedSlice×1 | `eab3347e504b1bb417b97222ba20a90f7e99b785cd4d432965cf33cc3529c763` |
+| `src/native/recording.zig` | append×1, appendSlice×1, close×4, create×1, deinit×13, destroy×1, dupe×3, free×11, initCapacity×1, open×1, toOwnedSlice×1 | `1474d30299f6c60a9a58f1385ef862de13cc74b584ebd06b1c63462c002eceb8` |
 | `src/native/screen.zig` | create×1, deinit×5, destroy×1, free×4, initCapacity×2, resize×1, toOwnedSlice×2 | `6ba8bd2a07a96129052a4ea261430f37598a02550019300298727e250b7722cc` |
-| `src/native/session.zig` | close×8, create×2, deinit×11, destroy×5, dupe×5, free×19, join×1, kill×1, pipeCloexec×1, spawn×2, waitpid×1 | `be74b2b923053ece8ae5bd2bf928f11f1837216ad2ac2954b3d3dacc26890df0` |
-| `src/native/vt_bridge.zig` | create×1, deinit×4, destroy×1, free×4, initCapacity×1, toOwnedSlice×1 | `916a352955cd1ab057b2eb8f3999ba443b6bbfa17c459bd56fb925a7812be68f` |
+| `src/native/session.zig` | close×8, create×2, deinit×11, destroy×5, dupe×5, free×19, join×1, kill×1, pipeCloexec×1, spawn×2, waitpid×1 | `3c353ff5340da5eb971d469b4f52475a7c56a0b1b773542555dbc530259148b2` |
+| `src/native/vt_bridge.zig` | create×1, deinit×4, destroy×1, free×4, initCapacity×1, toOwnedSlice×1 | `8151177df4fde48128e101f0289d65b2f9e819443d4dfb1c592b97bda5769f95` |
 | `src/native/wait.zig` | alloc×1, allocPrint×1, create×2, deinit×8, destroy×2, dupe×4, free×8 | `9632b5567af5258cc6eee2752e2cb5ea5d1c375c3e287fc39e4862febfdac010` |
 | `src/native.zig` | deinit×9, destroy×9, free×3, kill×1, waitpid×1 | `bac8a3acd61804eaf2f5760ad83bef13dc47727128c83124eeb8b4c2167fe0f6` |
 | `src/protocol/errors.zig` | deinit×2, free×1, toOwnedSlice×1 | `bb7c16cb992d28b04674cdf068a36be73a96a7fad0d513e0f710e9c35003aa38` |
@@ -120,7 +120,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/server/rpc_client.zig` | append×1, appendSlice×2, close×1, deinit×15, dupe×6, free×13 | `ba1acba7eea297d51855a2c311c9d8b14bd76ce45d8d25dfc643b4aea5d15bbc` |
 | `src/server/rpc_layout.zig` | deinit×19, dupe×3, free×4, initCapacity×1 | `5bddf35e9af0056897f9bd9495decac0a4494c3a077bfb37ef0b37b3c6f9ca6d` |
 | `src/server/rpc_pane.zig` | alloc×1, deinit×17, dupe×5, free×9 | `e6e8563942f1f03d5de2d0c1e0ad69f403b47e5f85f6ecb6d24bd0fb861783c7` |
-| `src/server/rpc_screen.zig` | alloc×1, deinit×12, dupe×1, free×8 | `d4ba3f04bc4e30160c04bb37326f645c48d7d10e78c49e711c43db7fd1950de1` |
+| `src/server/rpc_screen.zig` | alloc×1, create×1, deinit×14, destroy×1, dupe×1, free×11 | `84564e6cd3f1c0ef93fec334b673ac4a04e8dac8e33578dda6946e3fab9e9f03` |
 | `src/server/rpc_session.zig` | alloc×3, appendSlice×1, deinit×11, dupe×2, free×12 | `dcf39f218537f35cf40b447cfdfe6d2ce58d789c013494a3a7f4e4ad3f388713` |
 | `src/server/socket_bind.zig` | close×7, deinit×5, free×9, join×2, unixStreamSocket×1 | `01ec58aa560b4ba0b2348acf425c5f7f1593ee63e08d51c87cdf071429609313` |
 | `src/server/socket_dir.zig` | close×6, deinit×4, free×16, join×8, openat×1 | `80bca616c0146db21e0c32fb410eb9e6069fc0d59c53714263fc1401a229c4d6` |

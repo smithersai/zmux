@@ -256,12 +256,11 @@ fn buildAttachReplay(
             };
         },
         .ansi_restore => {
-            const end_off = native.scrollbackEndOffset();
-            const restore = try native.ansiRestore(allocator);
+            const restore = try native.ansiRestorePoint(allocator);
             return .{
-                .bytes = restore,
-                .start_offset = end_off,
-                .end_offset = end_off,
+                .bytes = restore.bytes,
+                .start_offset = restore.end_offset,
+                .end_offset = restore.end_offset,
                 .resumed = false,
                 .truncated = false,
             };
@@ -298,6 +297,47 @@ fn buildAttachReplay(
                 .truncated = false,
             };
         },
+    }
+}
+
+test "ansi_restore attach replay includes exactly the output before its end offset" {
+    const builtin = @import("builtin");
+    const vt_mod = @import("../vt.zig");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const updates = 20_000;
+    const update_len = 7;
+    const native = try native_mod.NativeSession.create(allocator, std.testing.io, .{
+        .id = "restore-point",
+        .shell = "/bin/sh",
+        .command = "i=0; while [ $i -lt 20000 ]; do printf '\\r%06d' $i; i=$((i+1)); done; exec sleep 60",
+        .rows = 2,
+        .cols = 20,
+    });
+    defer native.destroy();
+
+    var expected = try vt_mod.Terminal.init(allocator, .{ .rows = 2, .cols = 20 });
+    defer expected.deinit();
+    var fed: u64 = 0;
+    const started = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+    while (fed < updates * update_len) {
+        try std.testing.expect(std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - started < 60_000);
+        const replay = try buildAttachReplay(allocator, native, 1, .{ .mode = .ansi_restore });
+        defer allocator.free(replay.bytes);
+        while (fed < replay.end_offset) : (fed += 1) {
+            var update: [update_len]u8 = undefined;
+            _ = try std.fmt.bufPrint(&update, "\r{d:0>6}", .{fed / update_len});
+            expected.feed(update[@intCast(fed % update_len)..][0..1]);
+        }
+
+        var restored = try vt_mod.Terminal.init(allocator, .{ .rows = 2, .cols = 20 });
+        defer restored.deinit();
+        restored.feed(replay.bytes);
+        const want = try vt_mod.renderPlainText(&expected, allocator, .{});
+        defer allocator.free(want);
+        const got = try vt_mod.renderPlainText(&restored, allocator, .{});
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
     }
 }
 

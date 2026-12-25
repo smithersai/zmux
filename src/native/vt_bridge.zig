@@ -34,6 +34,12 @@ pub const DeltaTail = struct {
     truncated: bool,
 };
 
+/// ANSI restore bytes and the scrollback offset of the last byte they include.
+pub const AnsiRestorePoint = struct {
+    bytes: []u8,
+    end_offset: u64,
+};
+
 const max_queued_prompts: usize = 8;
 const max_queued_statuses: usize = 8;
 
@@ -202,6 +208,18 @@ pub fn ansiRestore(self: *NativeSession, allocator: Allocator) ![]u8 {
     defer self.mutex.unlock(self.io);
     assert(self.vt.rows() >= 1 and self.vt.cols() >= 1);
     return vt_mod.renderAnsiRestore(&self.vt, allocator);
+}
+
+/// Render the restore sequence and read its scrollback offset under one lock,
+/// so a client that resumes live output at `end_offset` repeats nothing.
+pub fn ansiRestorePoint(self: *NativeSession, allocator: Allocator) !AnsiRestorePoint {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    assert(self.vt.rows() >= 1 and self.vt.cols() >= 1);
+    return .{
+        .bytes = try vt_mod.renderAnsiRestore(&self.vt, allocator),
+        .end_offset = self.scrollback.endOffset(),
+    };
 }
 
 /// Copy retained scrollback bytes from `from_offset` up to `endOffset`, bounded by

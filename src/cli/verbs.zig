@@ -102,19 +102,46 @@ fn execLs(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix.fd_
     try connect_terminal.writeAllFd(out_fd, table);
 }
 
+/// Client-side limit for `pane.wait` and `pane.exec`: the daemon's own timeout
+/// plus time for its reply, within what `poll(2)` can express.
+fn longPollTimeoutMs(server_timeout_ms: u64) i64 {
+    return @intCast(@min(server_timeout_ms +| 5_000, std.math.maxInt(i32)));
+}
+
+const RunOutcome = union(enum) {
+    ok,
+    timed_out,
+    exit_status: i64,
+    signal: i64,
+};
+
+fn runOutcome(result: std.json.Value) RunOutcome {
+    const timed_out = connect_wire.jsonField(result, "timedOut");
+    if (timed_out == .bool and timed_out.bool) return .timed_out;
+    const exit_code = connect_wire.jsonField(result, "exitCode");
+    if (exit_code == .integer and exit_code.integer != 0) return .{ .exit_status = exit_code.integer };
+    const signal = connect_wire.jsonField(result, "signal");
+    if (signal == .integer) return .{ .signal = signal.integer };
+    return .ok;
+}
+
 fn execRun(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix.fd_t) !void {
     const target = parsed.target orelse return error.InvalidArguments;
     const cmd = try std.mem.join(client.allocator, " ", parsed.command_args);
     defer client.allocator.free(cmd);
     assert(target.len > 0 and cmd.len > 0);
-    const rpc_timeout: i64 = @intCast(@min(parsed.timeout_ms +| 5_000, 600_000));
+    const rpc_timeout: i64 = longPollTimeoutMs(parsed.timeout_ms);
     const resp = try client.call("pane.exec", .{
         .paneId = target,
         .command = cmd,
         .timeoutMs = parsed.timeout_ms,
     }, rpc_timeout);
     defer resp.deinit(client.allocator);
-    if (parsed.json) return emitJsonOrError(resp, out_fd);
+    if (parsed.json) {
+        try emitJsonOrError(resp, out_fd);
+        if (runOutcome(resp.result()) != .ok) return error.ReportedFailure;
+        return;
+    }
     if (resp.rpcError()) |err| {
         if (err.isMethodNotFound()) return help.diagnostic(client.io, "run/exec requires zmuxd >= 0.5.0", .{});
         return help.reportRpcError(client.io, err);
@@ -122,11 +149,11 @@ fn execRun(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix.fd
     if (connect_wire.jsonObjectString(resp.result(), "output")) |out_text| {
         try connect_terminal.writeAllFd(out_fd, out_text);
     }
-    const timed_out = connect_wire.jsonField(resp.result(), "timedOut");
-    if (timed_out == .bool and timed_out.bool) return help.diagnostic(client.io, "command timed out", .{});
-    const exit_code = connect_wire.jsonField(resp.result(), "exitCode");
-    if (exit_code == .integer and exit_code.integer != 0) {
-        return help.diagnostic(client.io, "command exited with status {d}", .{exit_code.integer});
+    switch (runOutcome(resp.result())) {
+        .ok => {},
+        .timed_out => return help.diagnostic(client.io, "command timed out", .{}),
+        .exit_status => |code| return help.diagnostic(client.io, "command exited with status {d}", .{code}),
+        .signal => |sig| return help.diagnostic(client.io, "pane shell was killed by signal {d}", .{sig}),
     }
 }
 
@@ -238,7 +265,7 @@ fn writeCaptureText(allocator: std.mem.Allocator, result: std.json.Value, out_fd
 fn execWait(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix.fd_t) !void {
     const target = parsed.target orelse return error.InvalidArguments;
     assert(target.len > 0 and parsed.timeout_ms > 0);
-    const rpc_timeout: i64 = @intCast(@min(parsed.timeout_ms +| 5_000, 600_000));
+    const rpc_timeout: i64 = longPollTimeoutMs(parsed.timeout_ms);
     const resp = try client.call("pane.wait", .{
         .paneId = target,
         .pattern = parsed.pattern,
@@ -253,9 +280,12 @@ fn execWait(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix.f
         if (parsed.json) return emitJsonOrError(resp, out_fd);
         return help.reportRpcError(client.io, err);
     }
-    if (parsed.json) return emitJsonOrError(resp, out_fd);
-    const reason = connect_wire.jsonObjectString(resp.result(), "reason") orelse "ok";
-    try printFormatted(client.allocator, out_fd, "{s}\n", .{reason});
+    if (parsed.json) {
+        try emitJsonOrError(resp, out_fd);
+    } else {
+        const reason = connect_wire.jsonObjectString(resp.result(), "reason") orelse "ok";
+        try printFormatted(client.allocator, out_fd, "{s}\n", .{reason});
+    }
     const matched = connect_wire.jsonField(resp.result(), "matched");
     if (matched == .bool and !matched.bool) return error.ReportedFailure;
 }
@@ -339,10 +369,17 @@ fn execRecord(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd: posix
         .@"export" => "export",
         .status => "status",
     };
+    // The daemon opens the recording and only takes absolute paths.
+    var cwd_buf: [posix.PATH_MAX]u8 = undefined;
+    const record_path = if (parsed.out_file) |file_path|
+        try std.fs.path.resolve(client.allocator, &.{ currentDir(&cwd_buf) orelse "", file_path })
+    else
+        null;
+    defer if (record_path) |owned| client.allocator.free(owned);
     const resp = try client.call("pane.record", .{
         .paneId = target,
         .action = act_name,
-        .path = parsed.out_file,
+        .path = record_path,
     }, rpc.default_timeout_ms);
     defer resp.deinit(client.allocator);
     if (parsed.json) return emitJsonOrError(resp, out_fd);
@@ -403,6 +440,76 @@ test "screen transparently falls back to session.capture on v0.4.0 MethodNotFoun
     var buf: [32]u8 = undefined;
     const n = try posix.read(out[0], &buf);
     try std.testing.expectEqualStrings("hi\n", buf[0..n]);
+}
+
+test "wait and run exit nonzero on failure with and without --json" {
+    const alloc = std.testing.allocator;
+    const Case = struct { args: []const []const u8, result: []const u8, fails: bool };
+    const wait_args = &[_][]const u8{ "zmux", "wait", "w", "--exit", "--json" };
+    const run_args = &[_][]const u8{ "zmux", "run", "w", "--json", "--", "true" };
+    const cases = [_]Case{
+        .{ .args = wait_args, .result = "{\"matched\":true,\"reason\":\"exit\"}", .fails = false },
+        .{ .args = wait_args, .result = "{\"matched\":false,\"reason\":\"timeout\"}", .fails = true },
+        .{ .args = wait_args[0..4], .result = "{\"matched\":false,\"reason\":\"timeout\"}", .fails = true },
+        .{ .args = run_args, .result = "{\"exitCode\":0,\"signal\":null,\"timedOut\":false}", .fails = false },
+        .{ .args = run_args, .result = "{\"exitCode\":3,\"signal\":null,\"timedOut\":false}", .fails = true },
+        .{ .args = run_args, .result = "{\"exitCode\":null,\"signal\":9,\"timedOut\":false}", .fails = true },
+        .{ .args = run_args, .result = "{\"exitCode\":null,\"signal\":null,\"timedOut\":true}", .fails = true },
+    };
+    for (cases) |case| {
+        const pair = try sys.socketPair();
+        defer sys.close(pair[1]);
+        const out = try sys.pipe();
+        defer sys.close(out[0]);
+        defer sys.close(out[1]);
+        const reply = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{s}}}\n", .{case.result});
+        defer alloc.free(reply);
+        try sys.sendAll(pair[1], reply);
+        var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+        defer client.deinit();
+
+        const parsed = try args_mod.parse(case.args, null);
+        const outcome = executeOnClient(&client, parsed, out[1]);
+        if (case.fails) try std.testing.expectError(error.ReportedFailure, outcome) else try outcome;
+
+        var buf: [256]u8 = undefined;
+        const n = try posix.read(out[0], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], if (parsed.json) case.result else "timeout") != null);
+    }
+}
+
+test "record start --out sends a path resolved against the caller's directory" {
+    const alloc = std.testing.allocator;
+    var cwd_buf: [posix.PATH_MAX]u8 = undefined;
+    const cwd = currentDir(&cwd_buf) orelse return error.SkipZigTest;
+    const relative = try std.fmt.allocPrint(alloc, "\"path\":\"{s}/demo.cast\"", .{cwd});
+    defer alloc.free(relative);
+    const cases = [_][2][]const u8{
+        .{ "demo.cast", relative },
+        .{ "/tmp/demo.cast", "\"path\":\"/tmp/demo.cast\"" },
+    };
+    for (cases) |case| {
+        const pair = try sys.socketPair();
+        defer sys.close(pair[1]);
+        const out = try sys.pipe();
+        defer sys.close(out[0]);
+        defer sys.close(out[1]);
+        try sys.sendAll(pair[1], "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"recording\":true}}\n");
+        var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+        defer client.deinit();
+        const parsed = try args_mod.parse(&.{ "zmux", "record", "w", "start", "--out", case[0] }, null);
+        try executeOnClient(&client, parsed, out[1]);
+
+        var buf: [posix.PATH_MAX + 256]u8 = undefined;
+        const n = try posix.read(pair[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], case[1]) != null);
+    }
+}
+
+test "long poll client limit outlasts the requested daemon timeout" {
+    try std.testing.expectEqual(@as(i64, 35_000), longPollTimeoutMs(30_000));
+    try std.testing.expectEqual(@as(i64, 3_605_000), longPollTimeoutMs(3_600_000));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i32)), longPollTimeoutMs(std.math.maxInt(u64)));
 }
 
 test "close falls back to session.terminate on v0.4.0 MethodNotFound" {
