@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
@@ -8,9 +9,9 @@ import test from "node:test"
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, "../../..")
 
-function runAudit(env = {}) {
+function runAudit(env = {}, cwd = root) {
   const out = execFileSync(process.execPath, [join(here, "run.mjs"), '{"refresh":false}'], {
-    cwd: root,
+    cwd,
     encoding: "utf8",
     env: { ...process.env, ...env }
   })
@@ -63,12 +64,52 @@ test("telemetry includes full benchmark list from bench/baseline.json", () => {
   assert.ok(report.telemetry.benchmarkSuiteCount >= 13)
 })
 
-test("all-green Lighthouse categories do not emit backwards passing opportunities", () => {
-  const report = runAudit({})
-  const allGreen = report.categories.every((c) => c.score >= 90)
-  if (allGreen) {
-    assert.equal(report.opportunities.length, 0)
-  }
+// Keep the real factory inputs but isolate the Uphill report from the checkout.
+// A high category score alone says nothing about individual failing metrics.
+function auditFixture(t, category) {
+  const cwd = mkdtempSync(join(tmpdir(), "zmux-audit-"))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  for (const dir of [".smithers", ".github"]) symlinkSync(join(root, dir), join(cwd, dir), "dir")
+  mkdirSync(join(cwd, ".uphill"))
+  writeFileSync(join(cwd, ".uphill", "report.json"), JSON.stringify({ categories: [category] }))
+  return runAudit({}, cwd)
+}
+
+test("all-green Lighthouse categories do not emit backwards passing opportunities", (t) => {
+  const report = auditFixture(t, {
+    name: "style",
+    // Give each metric room to improve so the runner evaluates its items.
+    score: 95,
+    metrics: [
+      { name: "coverage", score: 95, better: "higher", target: 90, items: [{ name: "covered", value: 95 }] },
+      { name: "length", score: 95, better: "lower", target: 70, items: [{ name: "small", value: 42 }] }
+    ]
+  })
+  assert.equal(report.categories[0].id, "style")
+  assert.equal(report.categories[0].band, "good")
+  assert.deepEqual(report.opportunities.filter((item) => item.category === "style"), [])
+})
+
+test("a high-scoring category still reports its failed check and omits passing items", (t) => {
+  const report = auditFixture(t, {
+    name: "correctness",
+    score: 99,
+    metrics: [
+      {
+        name: "coverage", score: 95, better: "higher", target: 90,
+        items: [{ name: "covered", value: 95 }, { name: "missing", value: 70 }]
+      },
+      {
+        name: "length", score: 95, better: "lower", target: 70,
+        items: [{ name: "small", value: 42 }, { name: "large", value: 88 }]
+      }
+    ]
+  })
+  const failures = report.opportunities.filter((item) => item.category === "correctness")
+  assert.deepEqual(failures.map(({ metric, item }) => [metric, item]).sort(), [
+    ["coverage", "missing"],
+    ["length", "large"]
+  ])
 })
 
 test("release tags use the qualified commit and reject a different tag target", () => {
