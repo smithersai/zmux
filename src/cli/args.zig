@@ -170,6 +170,7 @@ pub fn parse(argv: []const []const u8, failure: ?*ParseFailure) ParseError!Parse
         return out;
     }
     try args_sub.parseAttach(&out, argv[idx + 1 ..], failure);
+    if (out.show_help) out.command = .help;
     assert(out.target != null);
     return out;
 }
@@ -344,4 +345,9 @@ test "normalizeSignal maps all supported POSIX signals case-insensitively" {
     try std.testing.expectEqualStrings("SIGUSR2", normalizeSignal("sigusr2").?);
     try std.testing.expect(normalizeSignal("UNKNOWN") == null);
     try std.testing.expect(normalizeSignal("") == null);
+}
+
+test "implicit and explicit attach help select help before dispatch" {
+    try std.testing.expect((try parse(&.{ "zmux", "work", "--help" }, null)).command == .help);
+    try std.testing.expect((try parse(&.{ "zmux", "attach", "work", "-h" }, null)).command == .help);
 }

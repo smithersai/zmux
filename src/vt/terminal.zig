@@ -92,6 +92,12 @@ pub const Terminal = struct {
     /// Atomically resize primary grid, alt grid, and tab stops to `new_rows x new_cols`.
     /// On OOM, existing dimensions and state remain completely intact.
     pub fn resize(self: *Terminal, new_rows: u16, new_cols: u16) !void {
+        try self.resizeWithPty(new_rows, new_cols, null);
+    }
+
+    /// Allocate both grids before committing a paired PTY resize. A failed
+    /// ioctl leaves the terminal intact. Caller serializes output delivery.
+    pub fn resizeWithPty(self: *Terminal, new_rows: u16, new_cols: u16, handle: anytype) !void {
         const p_bufs = try Grid.prepareResize(self.allocator, new_rows, new_cols);
         errdefer p_bufs.deinit(self.allocator);
 
@@ -99,6 +105,8 @@ pub const Terminal = struct {
         errdefer a_bufs.deinit(self.allocator);
 
         const next_tabs = try allocDefaultTabStops(self.allocator, p_bufs.cols);
+        errdefer self.allocator.free(next_tabs);
+        if (comptime @TypeOf(handle) != @TypeOf(null)) try handle.resize(new_cols, new_rows);
         const copy_tabs = @min(self.tab_stops.len, next_tabs.len);
         @memcpy(next_tabs[0..copy_tabs], self.tab_stops[0..copy_tabs]);
 
@@ -534,14 +542,27 @@ test "Terminal resize is atomic under OOM and preserves content" {
     try std.testing.expectEqual(@as(u16, 6), term.rows());
     try std.testing.expectEqual(@as(u16, 12), term.cols());
 
+    const FakePty = struct {
+        commits: usize = 0,
+        pub fn resize(self: *@This(), _: u16, _: u16) !void {
+            self.commits += 1;
+            return error.InputOutput;
+        }
+    };
+    var fake: FakePty = .{};
+    try std.testing.expectError(error.InputOutput, term.resizeWithPty(8, 14, &fake));
+    try std.testing.expectEqual(@as(usize, 1), fake.commits);
+    try std.testing.expectEqual(@as(u16, 6), term.rows());
+    fake.commits = 0;
     // Simulate OOM on every possible allocation inside resize.
-    for (0..3) |fail_idx| {
+    for (0..5) |fail_idx| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
         var oom_term = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = 6 });
         defer oom_term.deinit();
         const orig_alloc = oom_term.allocator;
         oom_term.allocator = failing.allocator();
-        const res = oom_term.resize(8, 12);
+        const res = oom_term.resizeWithPty(8, 12, &fake);
+        try std.testing.expectEqual(@as(usize, 0), fake.commits);
         oom_term.allocator = orig_alloc;
         try std.testing.expectError(error.OutOfMemory, res);
         try std.testing.expectEqual(@as(u16, 3), oom_term.rows());

@@ -27,6 +27,7 @@ const protocolSrcs = [
 ] as const
 const logSrcs = ["src/log.zig", "src/log/format.zig"] as const
 const sysSrcs = [
+  ...logSrcs,
   "src/sys.zig",
   "src/sys/child.zig",
   "src/sys/fd.zig",
@@ -79,6 +80,7 @@ const nativeSrcs = [
   "src/native.zig",
   "src/native/control.zig",
   "src/native/events.zig",
+  "src/native/exec.zig",
   "src/native/harness.zig",
   "src/native/keys.zig",
   "src/native/reader.zig",
@@ -112,37 +114,6 @@ const muxSrcs = [
   "src/mux/types.zig",
   ...bufferSrcs,
   ...nativeSrcs
-] as const
-const connectSrcs = [
-  "src/connect.zig",
-  "src/connect/cli.zig",
-  "src/connect/events.zig",
-  "src/connect/rpc.zig",
-  "src/connect/run_loop.zig",
-  "src/connect/spawn.zig",
-  "src/connect/terminal.zig",
-  "src/connect/verbs.zig",
-  "src/connect/wire.zig",
-  ...rpcLineReaderSrcs,
-  ...protocolSrcs,
-  ...socketPathSrcs,
-  ...sysSrcs
-] as const
-const cliSrcs = [
-  "src/cli.zig",
-  "src/cli/args.zig",
-  "src/cli/args_sub.zig",
-  "src/cli/attach.zig",
-  "src/cli/doctor.zig",
-  "src/cli/help.zig",
-  "src/cli/mcp.zig",
-  "src/cli/mcp_tools.zig",
-  "src/cli/rpc.zig",
-  "src/cli/ssh.zig",
-  "src/cli/stream.zig",
-  "src/cli/verbs.zig",
-  ...connectSrcs,
-  ...logSrcs
 ] as const
 const cApiSrcs = [
   "src/c_api.zig",
@@ -190,6 +161,38 @@ const serverSrcs = [
   ...socketPathSrcs,
   ...sysSrcs,
   ...bufferSrcs
+] as const
+const connectSrcs = [
+  ...serverSrcs,
+  "src/connect.zig",
+  "src/connect/cli.zig",
+  "src/connect/events.zig",
+  "src/connect/rpc.zig",
+  "src/connect/run_loop.zig",
+  "src/connect/spawn.zig",
+  "src/connect/terminal.zig",
+  "src/connect/verbs.zig",
+  "src/connect/wire.zig",
+  ...rpcLineReaderSrcs,
+  ...protocolSrcs,
+  ...socketPathSrcs,
+  ...sysSrcs
+] as const
+const cliSrcs = [
+  "src/cli.zig",
+  "src/cli/args.zig",
+  "src/cli/args_sub.zig",
+  "src/cli/attach.zig",
+  "src/cli/doctor.zig",
+  "src/cli/help.zig",
+  "src/cli/mcp.zig",
+  "src/cli/mcp_tools.zig",
+  "src/cli/rpc.zig",
+  "src/cli/ssh.zig",
+  "src/cli/stream.zig",
+  "src/cli/verbs.zig",
+  ...connectSrcs,
+  ...logSrcs
 ] as const
 const daemonSrcs = [
   "src/daemon.zig",
@@ -307,6 +310,12 @@ const testCApi = S.Shell.Test({
   args: ["build", "--cache-dir", ".zig-cache/smthrs-test-c-api", "test-c-api"],
   data: files([...cApiSrcs, "test/c_api/smoke.c", ...buildManifests]),
   timeout: "5m"
+})
+const testPackageInputs = S.Shell.Test({
+  bin: node,
+  args: ["--test", "test/package-inputs.test.mjs"],
+  data: files(["PACKAGE.ts", "test/package-inputs.test.mjs", ...mainSrcs]),
+  timeout: "2m"
 })
 const testOpenRpc = S.Shell.Test({
   bin: node,
@@ -547,6 +556,7 @@ export const Package = S.Package({
     testCli,
     testCApiZig,
     testCApi,
+    testPackageInputs,
     testOpenRpc,
     testPackaging,
     testInstallPosix,

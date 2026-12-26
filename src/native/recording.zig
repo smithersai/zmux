@@ -29,9 +29,13 @@ pub const StartOptions = struct {
     max_bytes: usize = default_max_bytes,
 };
 
+/// Why a file stopped accepting events.
+pub const FileState = enum { memory, writing, stopped, full, failed };
+
 /// Snapshot of a pane's recording status for `pane.record`.
 pub const RecordStatus = struct {
     recording: bool,
+    file_state: FileState = .memory,
     path: ?[]u8,
     bytes_written: u64,
     started_at_ms: ?i64,
@@ -62,6 +66,11 @@ pub const Recorder = struct {
     frames: std.ArrayList(Frame) = .empty,
     file_path: ?[]u8 = null,
     file_fd: sys.fd_t = -1,
+    file_state: FileState = .memory,
+    carry: [4]u8 = undefined,
+    carry_len: usize = 0,
+    carry_time: u64 = 0,
+    owner: ?Allocator = null,
 
     /// Release all retained frames, path memory, and any open file descriptor.
     pub fn deinit(self: *Recorder, allocator: Allocator) void {
@@ -111,10 +120,11 @@ pub const Recorder = struct {
         var fd: sys.fd_t = -1;
         var header_written: u64 = 0;
         if (owned_path) |p| {
-            fd = openRecordingFile(p) catch return error.InputOutput;
-            errdefer sys.close(fd);
             var hdr_buf: [160]u8 = undefined;
             const hdr = formatHeader(&hdr_buf, cols, rows, @divFloor(now_ms, 1000));
+            if (hdr.len > cap) return error.InvalidParams;
+            fd = openRecordingFile(p) catch return error.InputOutput;
+            errdefer sys.close(fd);
             sys.writeAll(fd, hdr) catch return error.InputOutput;
             header_written = hdr.len;
         }
@@ -124,6 +134,9 @@ pub const Recorder = struct {
         if (self.file_path) |old| allocator.free(old);
         self.file_path = owned_path;
         self.file_fd = fd;
+        self.owner = allocator;
+        self.carry_len = 0;
+        self.file_state = if (fd >= 0) .writing else .memory;
         self.active = true;
         self.started_mono_ns = mono_ns;
         self.started_at_ms = now_ms;
@@ -131,11 +144,16 @@ pub const Recorder = struct {
         self.initial_cols = cols;
         self.max_bytes = cap;
         self.bytes_written = header_written;
-        assert(self.active);
+        if (header_written == cap) self.finishFile(.full);
     }
 
     /// Stop the active recording and flush/close any open file descriptor.
     pub fn stop(self: *Recorder) void {
+        if (self.active and self.carry_len > 0) {
+            self.commit(self.owner.?, self.carry_time, self.carry[0..self.carry_len]);
+        }
+        self.carry_len = 0;
+        if (self.file_state == .writing) self.file_state = .stopped;
         self.active = false;
         self.closeFile();
         assert(!self.active and self.file_fd == -1);
@@ -148,10 +166,40 @@ pub const Recorder = struct {
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const rel_ns: u64 = if (now_ns > self.started_mono_ns) @intCast(now_ns - self.started_mono_ns) else 0;
 
-        if (self.file_fd >= 0) {
-            self.writeFrameToFile(allocator, rel_ns, data);
+        var bytes = data;
+        if (self.carry_len != 0) {
+            const needed = std.unicode.utf8ByteSequenceLength(self.carry[0]) catch 1;
+            while (self.carry_len < needed and bytes.len > 0 and bytes[0] & 0xc0 == 0x80) {
+                self.carry[self.carry_len] = bytes[0];
+                self.carry_len += 1;
+                bytes = bytes[1..];
+            }
+            if (self.carry_len < needed and bytes.len == 0) return;
+            self.commit(allocator, self.carry_time, self.carry[0..self.carry_len]);
+            self.carry_len = 0;
         }
+        if (bytes.len == 0 or !self.active) return;
+        var lead = bytes.len - 1;
+        while (lead > 0 and bytes.len - lead < 4 and bytes[lead] & 0xc0 == 0x80) lead -= 1;
+        const width = std.unicode.utf8ByteSequenceLength(bytes[lead]) catch 1;
+        if (width > bytes.len - lead) {
+            self.carry_len = bytes.len - lead;
+            @memcpy(self.carry[0..self.carry_len], bytes[lead..]);
+            self.carry_time = rel_ns;
+            bytes = bytes[0..lead];
+        }
+        if (bytes.len != 0) self.commit(allocator, rel_ns, bytes);
+    }
+
+    fn commit(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) void {
+        if (self.file_fd >= 0 and !self.writeFrameToFile(allocator, rel_ns, data)) return;
         self.appendRingFrame(allocator, rel_ns, data);
+    }
+
+    fn finishFile(self: *Recorder, reason: FileState) void {
+        self.file_state = reason;
+        self.active = false;
+        self.closeFile();
     }
 
     fn appendRingFrame(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) void {
@@ -174,35 +222,57 @@ pub const Recorder = struct {
             return;
         };
         self.ring_bytes += copy.len;
-        if (self.file_fd < 0) self.bytes_written += copy.len;
+        if (self.file_state == .memory) self.bytes_written += copy.len;
     }
 
-    fn writeFrameToFile(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) void {
+    fn writeFrameToFile(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) bool {
         assert(self.file_fd >= 0);
-        if (self.bytes_written >= self.max_bytes) return;
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
-        writeEventLine(&out.writer, rel_ns, data) catch return;
-        const line = out.written();
-        if (self.bytes_written + line.len > self.max_bytes) return;
-        sys.writeAll(self.file_fd, line) catch |err| {
-            log.warn("recording_file_write_failed", .{ .err = err });
-            self.closeFile();
-            return;
+        writeEventLine(&out.writer, rel_ns, data) catch {
+            self.finishFile(.failed);
+            return false;
         };
-        self.bytes_written += line.len;
+        var line = out.written();
+        if (self.bytes_written + line.len > self.max_bytes) {
+            self.finishFile(.full);
+            return false;
+        }
+        while (line.len > 0) {
+            const n = sys.write(self.file_fd, line) catch |err| {
+                log.warn("recording_file_write_failed", .{ .err = err });
+                self.finishFile(.failed);
+                return false;
+            };
+            if (n == 0) {
+                self.finishFile(.failed);
+                return false;
+            }
+            self.bytes_written += n;
+            line = line[n..];
+        }
+        if (self.bytes_written == self.max_bytes) self.finishFile(.full);
+        return true;
     }
 
     /// Format the retained in-memory frames as a complete asciicast v2 NDJSON document.
     pub fn exportAsciicast(self: *const Recorder, allocator: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = try .initCapacity(allocator, 256 + self.ring_bytes);
+        return self.exportLimited(allocator, std.math.maxInt(usize));
+    }
+
+    /// Stop serialization as soon as the next encoded line exceeds the RPC budget.
+    pub fn exportLimited(self: *const Recorder, allocator: Allocator, limit: usize) ![]u8 {
+        if (self.ring_bytes > limit) return error.LimitExceeded;
+        var out: std.Io.Writer.Allocating = try .initCapacity(allocator, @min(limit, 256 + self.ring_bytes));
         errdefer out.deinit();
         var hdr_buf: [160]u8 = undefined;
         const ts_sec: i64 = if (self.started_at_ms) |ms| @divFloor(ms, 1000) else 0;
         const hdr = formatHeader(&hdr_buf, self.initial_cols, self.initial_rows, ts_sec);
+        if (hdr.len > limit) return error.LimitExceeded;
         try out.writer.writeAll(hdr);
         for (self.frames.items) |frame| {
             try writeEventLine(&out.writer, frame.rel_ns, frame.bytes);
+            if (out.written().len > limit) return error.LimitExceeded;
         }
         return out.toOwnedSlice();
     }
@@ -214,6 +284,7 @@ pub fn startRecording(self: *NativeSession, opts: StartOptions) !RecordStatus {
     defer self.mutex.unlock(self.io);
     const rows = self.vt.rows();
     const cols = self.vt.cols();
+    if (self.reader_finished.load(.seq_cst)) return error.SessionTerminated;
     try self.recorder.start(self.allocator, self.io, rows, cols, opts);
     return statusLocked(self, self.allocator);
 }
@@ -240,10 +311,18 @@ pub fn exportAsciicast(self: *NativeSession, allocator: Allocator) ![]u8 {
     return self.recorder.exportAsciicast(allocator);
 }
 
+/// Serialize only as much as a bounded RPC response can contain.
+pub fn exportRecordingLimited(self: *NativeSession, allocator: Allocator, limit: usize) ![]u8 {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.recorder.exportLimited(allocator, limit);
+}
+
 fn statusLocked(self: *const NativeSession, allocator: Allocator) !RecordStatus {
     const path = if (self.recorder.file_path) |p| try allocator.dupe(u8, p) else null;
     return .{
         .recording = self.recorder.active,
+        .file_state = self.recorder.file_state,
         .path = path,
         .bytes_written = self.recorder.bytes_written,
         .started_at_ms = self.recorder.started_at_ms,
@@ -290,6 +369,7 @@ test "Recorder captures bounded frames and exports valid asciicast v2 NDJSON" {
     rec.recordChunk(allocator, std.testing.io, "world\r\n");
     rec.stop();
 
+    try std.testing.expectError(error.LimitExceeded, rec.exportLimited(allocator, 8));
     const cast = try rec.exportAsciicast(allocator);
     defer allocator.free(cast);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cast, "\n"), '\n');
@@ -349,10 +429,60 @@ test "NativeSession streams asciicast v2 recording to file and in-memory ring" {
     try std.testing.expect(std.mem.indexOf(u8, exported, "\"version\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, exported, "RECORDED_LINE") != null);
 
+    try std.testing.expectError(error.InvalidParams, native.startRecording(.{ .path = path, .max_bytes = 1 }));
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
     defer file.close(std.testing.io);
     var file_buf: [4096]u8 = undefined;
     const n = try file.readPositionalAll(std.testing.io, &file_buf, 0);
+    try std.testing.expectEqual(st2.bytes_written, @as(u64, n));
     try std.testing.expect(std.mem.indexOf(u8, file_buf[0..n], "\"version\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_buf[0..n], "RECORDED_LINE") != null);
+}
+
+test "recording preserves every byte partition of two, three and four byte characters" {
+    const a = std.testing.allocator;
+    const text = "é界🚀";
+    for (0..1 << (text.len - 1)) |mask| {
+        var rec: Recorder = .{};
+        defer rec.deinit(a);
+        try rec.start(a, std.testing.io, 24, 80, .{});
+        var start: usize = 0;
+        for (1..text.len + 1) |end| {
+            if (end < text.len and mask & (@as(usize, 1) << @intCast(end - 1)) == 0) continue;
+            rec.recordChunk(a, std.testing.io, text[start..end]);
+            start = end;
+        }
+        rec.stop();
+        const cast = try rec.exportAsciicast(a);
+        defer a.free(cast);
+        var lines = std.mem.tokenizeScalar(u8, cast, '\n');
+        _ = lines.next();
+        var offset: usize = 0;
+        while (lines.next()) |line| {
+            var event = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer event.deinit();
+            const bytes = event.value.array.items[2].string;
+            try std.testing.expect(std.mem.startsWith(u8, text[offset..], bytes));
+            offset += bytes.len;
+        }
+        try std.testing.expectEqual(text.len, offset);
+    }
+}
+
+test "file budget exhaustion and write failure permanently stop accounting" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |full| {
+        var rec: Recorder = .{};
+        defer rec.deinit(a);
+        try rec.start(a, std.testing.io, 24, 80, .{ .max_bytes = if (full) 2 else 4096 });
+        const pair = try sys.pipe();
+        defer sys.close(pair[1]);
+        rec.file_fd = pair[0]; // read end rejects writes
+        rec.file_state = .writing;
+        rec.recordChunk(a, std.testing.io, "more");
+        rec.recordChunk(a, std.testing.io, "a");
+        try std.testing.expect(!rec.active);
+        try std.testing.expectEqual(if (full) FileState.full else FileState.failed, rec.file_state);
+        try std.testing.expectEqual(@as(u64, 0), rec.bytes_written);
+    }
 }

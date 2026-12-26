@@ -95,10 +95,23 @@ pub fn zoomPane(self: *Manager, pane_target: []const u8, zoomed: ?bool) !void {
 /// Explicitly close a single pane (pruning its window or session if last).
 /// Fails with `PaneNotFound` if `target` does not resolve to a pane.
 pub fn closePane(self: *Manager, target: []const u8) !void {
+    return closePaneWithForce(self, target, false);
+}
+
+fn checkForeground(pane: *types.Pane) !void {
+    const handle = &pane.native.handle;
+    const fg = handle.foregroundPgid();
+    if (fg > 0 and fg != handle.child_pid) return error.PaneRunning;
+    if (fg == 0 and handle.isReaped() and handle.orphanedForegroundGroup() != null) return error.PaneRunning;
+}
+
+/// Allow an explicit forced close to hang up a separate foreground job.
+pub fn closePaneWithForce(self: *Manager, target: []const u8, force: bool) !void {
     const removed: RemovedItems = blk: {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const found = lookup.resolveTargetPaneLocked(self, target) orelse return error.PaneNotFound;
+        if (!force) try checkForeground(found.pane);
         if (found.window.panes.items.len == 1 and found.session.windows.items.len == 1) {
             break :blk removal.takeSessionLocked(self, found.session);
         }
@@ -110,10 +123,18 @@ pub fn closePane(self: *Manager, target: []const u8) !void {
 /// Explicitly close a window and all panes inside it (pruning its session if last).
 /// Fails with `WindowNotFound` if `target` does not resolve to a window.
 pub fn closeWindow(self: *Manager, target: []const u8) !void {
+    return closeWindowWithForce(self, target, false);
+}
+
+/// Check every pane before mutating the layout or detaching any clients.
+pub fn closeWindowWithForce(self: *Manager, target: []const u8, force: bool) !void {
     const removed: RemovedItems = blk: {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const found = lookup.findWindowWithParentLocked(self, target) orelse return error.WindowNotFound;
+        if (!force) {
+            for (found.window.panes.items) |pane| try checkForeground(pane);
+        }
         if (found.session.windows.items.len == 1) {
             break :blk removal.takeSessionLocked(self, found.session);
         }
@@ -287,11 +308,72 @@ test "read-only observers and multi-client resize policies control PTY geometry"
     try std.testing.expectEqual(@as(u16, 20), p1.native.vt.rows());
     try std.testing.expectEqual(@as(u16, 60), p1.native.vt.cols());
 
+    try manager.admitMutation(p1.native, small.id, .{ .rows = 30, .cols = 90 });
+    try std.testing.expectEqual(@as(u16, 30), p1.native.vt.rows());
+    try std.testing.expectEqual(@as(u16, 90), p1.native.vt.cols());
+    try std.testing.expectError(error.ReadOnlyClient, manager.admitMutation(p1.native, ro.id, null));
+
     // Switching `small` to `.largest` expands to max (40x120), ignoring the 10x40 read-only observer.
     var updated = try manager.setClientMode(small.id, null, .largest);
     defer updated.deinit(allocator);
     try std.testing.expectEqual(types.ResizePolicy.largest, updated.resize_policy);
     try std.testing.expectEqual(@as(u16, 40), p1.native.vt.rows());
     try std.testing.expectEqual(@as(u16, 120), p1.native.vt.cols());
+    try std.testing.expectEqual(@as(u16, 30), updated.rows);
+    try std.testing.expectEqual(@as(u16, 90), updated.cols);
+    var next = try manager.newWindow(p1.session_id, mux.test_support.cat_opts);
+    defer next.deinit();
+    try manager.switchClient(small.id, next.pane_id);
+    try std.testing.expectEqual(@as(u16, 30), next.native.vt.rows());
+    try std.testing.expectEqual(@as(u16, 90), next.native.vt.cols());
     try manager.checkInvariants(allocator);
+}
+
+test "foreground job blocks ordinary pane and whole window close without layout changes" {
+    const sys = @import("../sys.zig");
+    _ = sys.statAt(sys.cwd_fd, "/bin/bash", true) catch return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var manager = Manager.init(a, std.testing.io, null);
+    defer manager.deinit();
+    var idle = try manager.createSessionPane(.{ .shell = "/bin/sh", .command = "exec cat" });
+    defer idle.deinit();
+    var busy = try manager.splitPane(idle.pane_id, .vertical, .{
+        .shell = "/bin/bash",
+        .env = &.{ "HOME=/nonexistent", "PS1=zmux$ " },
+    });
+    defer busy.deinit();
+    try busy.native.send("sleep 30", true);
+    const limit = sys.monotonicMs() + 5000;
+    while (true) {
+        const fg = busy.native.handle.foregroundPgid();
+        if (fg > 0 and fg != busy.native.handle.child_pid) break;
+        try std.testing.expect(sys.monotonicMs() < limit);
+        sys.sleepMs(5);
+    }
+    try std.testing.expectError(error.PaneRunning, manager.closePane(busy.pane_id));
+    try std.testing.expectError(error.PaneRunning, manager.closeWindowWithForce(idle.window_id, false));
+    try manager.checkInvariants(a);
+    for ([_][]const u8{ idle.pane_id, busy.pane_id }) |id| {
+        const present = manager.find(id) orelse return error.PaneNotFound;
+        present.release();
+    }
+    try manager.closeWindowWithForce(idle.window_id, true);
+    try std.testing.expectEqual(@as(usize, 0), manager.sessionCount());
+}
+
+test "explicit pane resize preserves distinct client measurements" {
+    const a = std.testing.allocator;
+    var manager = Manager.init(a, std.testing.io, null);
+    defer manager.deinit();
+    var pane = try manager.createSessionPane(mux.test_support.cat_opts);
+    defer pane.deinit();
+    var first = try manager.attachClient(pane.pane_id, 24, 80);
+    defer first.deinit(a);
+    var second = try manager.attachClient(pane.pane_id, 32, 90);
+    defer second.deinit(a);
+    try manager.resizePane(pane.pane_id, 40, 100);
+    manager.mutex.lockUncancelable(manager.io);
+    defer manager.mutex.unlock(manager.io);
+    try std.testing.expectEqual(first.rows, manager.clients.items[0].rows);
+    try std.testing.expectEqual(second.cols, manager.clients.items[1].cols);
 }

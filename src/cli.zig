@@ -83,7 +83,11 @@ pub fn dispatch(allocator: std.mem.Allocator, io: std.Io, parsed: args.ParsedArg
         .ssh => try ssh.run(allocator, io, parsed),
         .mcp => try mcp.run(allocator, io, parsed.socket_path, parsed.spawn_daemon),
         .doctor => try doctor.run(allocator, io, parsed.socket_path, parsed.json, 1),
-        .daemon => try execDaemon(allocator, io, parsed.command_args),
+        .daemon => {
+            const extra = try daemonArgs(allocator, parsed);
+            defer allocator.free(extra);
+            try execDaemon(allocator, io, extra);
+        },
         .new,
         .ls,
         .run,
@@ -101,6 +105,26 @@ pub fn dispatch(allocator: std.mem.Allocator, io: std.Io, parsed: args.ParsedArg
         .record,
         => try verbs.run(allocator, io, parsed, 1),
     }
+}
+
+fn daemonArgs(allocator: std.mem.Allocator, parsed: args.ParsedArgs) ![][]const u8 {
+    const extra = parsed.command_args;
+    // The daemon parser takes the last --socket, so a subcommand flag wins.
+    const path = parsed.socket_path orelse return allocator.dupe([]const u8, extra);
+    const result = try allocator.alloc([]const u8, extra.len + 2);
+    result[0] = "--socket";
+    result[1] = path;
+    @memcpy(result[2..], extra);
+    return result;
+}
+
+test "daemon forwards global socket before daemon-local overrides" {
+    const a = std.testing.allocator;
+    const p = try args.parse(&.{ "zmux", "--socket", "/a", "daemon", "--socket", "/b" }, null);
+    const extra = try daemonArgs(a, p);
+    defer a.free(extra);
+    try std.testing.expectEqualStrings("/a", extra[1]);
+    try std.testing.expectEqualStrings("/b", extra[3]);
 }
 
 /// Locate sibling `zmuxd` (or `smithers-session-daemon`) and replace this process via `execve`.

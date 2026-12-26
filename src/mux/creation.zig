@@ -49,7 +49,7 @@ pub fn newWindow(self: *Manager, session_id: []const u8, opts: CreateOptions) !P
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
-    const session = lookup.findSessionLocked(self, session_id) orelse return error.SessionNotFound;
+    const session = lookup.resolveTargetSessionLocked(self, session_id) orelse return error.SessionNotFound;
     try checkPaneLimitsLocked(self, opts.scrollback_bytes);
     const window_id = try nextIdLocked(self, "win", &self.next_window_id);
     defer self.allocator.free(window_id);
@@ -109,7 +109,7 @@ pub fn splitPane(self: *Manager, target_pane_id: []const u8, axis: Axis, opts: C
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
-    const found = lookup.findPaneWithParentsLocked(self, target_pane_id) orelse return error.PaneNotFound;
+    const found = lookup.resolveTargetPaneLocked(self, target_pane_id) orelse return error.PaneNotFound;
     // The pane list and the layout agree (checkInvariants); a missing
     // leaf is reported, never assumed away.
     const leaf = found.window.layout.findLeaf(found.pane.id, 0) orelse return error.PaneNotFound;

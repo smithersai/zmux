@@ -83,14 +83,22 @@ fn writeAnsiRestoreWithScrollback(
     try writeOscRestore(term, w);
     try writePrePaintModes(term, w);
 
+    try w.writeAll("\x1b[?1049l\x1b[?6l\x1b[?7l\x1b[r\x1b[0m\x1b[2J\x1b[H");
+    var style = try paintGrid(&term.primary, w, max_scrollback_tail);
     if (term.isAltScreen()) {
-        try w.writeAll("\x1b[?1049h\x1b[2J\x1b[H");
-    } else {
-        try w.writeAll("\x1b[2J\x1b[H");
+        // Render the DECSC slot as the live primary cursor before 1049 saves it.
+        var primary = term.*;
+        primary.modes.alt_screen = false;
+        primary.cur.restore(false, &primary.modes, primary.rows(), primary.cols());
+        try writePostPaintState(&primary, w, &style);
+        try w.writeAll("\x1b[?1049h\x1b[?6l\x1b[?7l\x1b[4l\x1b[20l\x1b[0m\x1b[2J\x1b[H");
+        style = try paintGrid(&term.alt, w, 0);
     }
+    try writePostPaintState(term, w, &style);
+}
 
-    const g = term.activeGrid();
-    const sb_take = if (term.isAltScreen()) 0 else @min(max_scrollback_tail, g.scrollbackCount());
+fn paintGrid(g: *const Grid, w: *std.Io.Writer, limit: usize) !Style {
+    const sb_take = @min(limit, g.scrollbackCount());
     const total = sb_take + g.rows;
     assert(total >= g.rows);
 
@@ -106,7 +114,7 @@ fn writeAnsiRestoreWithScrollback(
         try writeStyledRow(w, lineAt(g, sb_take, idx), g.cols, &cur_style);
     }
 
-    try writePostPaintState(term, w, &cur_style);
+    return cur_style;
 }
 
 /// Stream a valid JSON snapshot of the terminal state to `writer`.
@@ -256,12 +264,25 @@ fn writePostPaintState(term: *const Terminal, w: *std.Io.Writer, cur_style: *Sty
     try w.writeAll(if (m.autowrap) "\x1b[?7h" else "\x1b[?7l");
     try w.writeAll(if (m.insert_mode) "\x1b[4h" else "\x1b[4l");
     try w.writeAll(if (m.linefeed_mode) "\x1b[20h" else "\x1b[20l");
-    if (m.origin_mode) {
-        try w.writeAll("\x1b[?6h");
-        const rel_row = if (cur.row >= g.scroll_top) cur.row - g.scroll_top else 0;
-        try w.print("\x1b[{d};{d}H", .{ rel_row + 1, cur.col + 1 });
-    } else {
-        try w.print("\x1b[{d};{d}H", .{ cur.row + 1, cur.col + 1 });
+    if (m.origin_mode) try w.writeAll("\x1b[?6h");
+    const row = if (m.origin_mode) cur.row -| g.scroll_top else cur.row;
+    const line = g.rowSlice(cur.row);
+    const col = if (cur.pending_wrap and line[cur.col].isContinuation()) cur.col -| 1 else cur.col;
+    try w.print("\x1b[{d};{d}H", .{ row + 1, col + 1 });
+    // CUP clears pending wrap. Repaint just the margin glyph with DECAWM
+    // enabled, then restore rendition without moving the cursor.
+    if (cur.pending_wrap) {
+        const cell = line[col];
+        if (m.insert_mode) try w.writeAll("\x1b[4l");
+        try writeStyleDelta(w, cur.style, cell.style);
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(if (cell.cp == 0) ' ' else cell.cp, &buf) catch blk: {
+            buf[0] = ' ';
+            break :blk 1;
+        };
+        try w.writeAll(buf[0..n]);
+        try writeStyleDelta(w, cell.style, cur.style);
+        if (m.insert_mode) try w.writeAll("\x1b[4h");
     }
     const kitty = m.kittyFlags();
     if (kitty != 0) try w.print("\x1b[>{d}u", .{kitty});

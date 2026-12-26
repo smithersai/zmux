@@ -22,6 +22,7 @@ pub const AttachOptions = struct {
     socket_path: ?[]const u8 = null,
     spawn_daemon: bool = true,
     auto_create: bool = true,
+    remote: bool = false,
     command: ?[]const u8 = null,
     detach_key: ?u8 = args_mod.default_detach_key,
     read_only: bool = false,
@@ -105,7 +106,7 @@ pub fn attachSession(allocator: std.mem.Allocator, io: std.Io, opts: AttachOptio
     defer if (state.switched_pane) |p| allocator.free(p);
     defer state.pending_sends.deinit(allocator);
 
-    const outcome = try runTrackedLoop(
+    const outcome = if (attachExited(attached)) connect_events.RunOutcome.session_ended else try runTrackedLoop(
         allocator,
         &client,
         &state,
@@ -145,7 +146,7 @@ fn attachOrCreate(
     size: connect_terminal.TerminalSize,
 ) !rpc.Response {
     var cwd_buf: [posix.PATH_MAX]u8 = undefined;
-    const cwd = currentDir(&cwd_buf);
+    const cwd = if (opts.remote) null else currentDir(&cwd_buf);
     const create_if_missing = if (opts.auto_create and !opts.read_only) CreateSpec{
         .id = opts.target,
         .rows = size.rows,
@@ -262,224 +263,15 @@ pub fn runTrackedLoop(
     read_only: bool,
     piped: bool,
 ) !connect_events.RunOutcome {
-    assert(state.pane_id.len > 0 and client.fd >= 0);
-    try sys.setNonBlocking(client.fd);
-    var loop: TrackedLoop = .{
-        .allocator = allocator,
-        .client = client,
-        .state = state,
-        .stdin_fd = stdin_fd,
-        .stdout_fd = stdout_fd,
+    return @import("../connect/run_loop.zig").runLoop(stdin_fd, stdout_fd, client.fd, &client.reader, allocator, .{
+        .pane_id = state.pane_id,
+        .client_id = state.client_id,
+        .tracked = state,
         .detach_key = detach_key,
         .read_only = read_only,
         .piped = piped,
-        .resize_pending = !read_only,
-        .stdin_unpoll = connect_terminal.pollUnsupported(stdin_fd),
-        .stdout_unpoll = connect_terminal.pollUnsupported(stdout_fd),
-    };
-    defer loop.deinit();
-    while (true) {
-        if (try loop.step()) |outcome| return outcome;
-    }
-}
-
-const TrackedLoop = struct {
-    allocator: std.mem.Allocator,
-    client: *rpc.RpcClient,
-    state: *connect_events.RunState,
-    stdin_fd: posix.fd_t,
-    stdout_fd: posix.fd_t,
-    detach_key: ?u8,
-    read_only: bool,
-    piped: bool,
-    outbound: connect_terminal.WriteQueue = .{},
-    pending_out: ?[]u8 = null,
-    sent_out: usize = 0,
-    eof_outcome: ?connect_events.RunOutcome = null,
-    stdin_eof: bool = false,
-    resize_pending: bool,
-    stdin_unpoll: bool,
-    stdout_unpoll: bool,
-
-    fn deinit(self: *TrackedLoop) void {
-        self.outbound.bytes.deinit(self.allocator);
-        if (self.pending_out) |b| self.allocator.free(b);
-    }
-
-    fn step(self: *TrackedLoop) !?connect_events.RunOutcome {
-        assert(self.sent_out == 0 or self.pending_out != null);
-        if (self.pending_out == null) {
-            try drainBuffered(self.allocator, self.client, self.state, &self.pending_out, &self.eof_outcome);
-        }
-        if (self.eof_outcome) |out| {
-            if (self.pending_out == null and (out != .detached or self.outbound.pending().len == 0)) return out;
-        }
-        if (!self.read_only and self.resize_pending and self.eof_outcome == null) {
-            self.resize_pending = false;
-            try maybeQueueResize(self.allocator, self.state, &self.outbound, self.stdout_fd, self.stdin_fd);
-        }
-        if (!self.read_only and connect_terminal.g_winch_flag.swap(false, .seq_cst)) self.resize_pending = true;
-        return self.pollAndService();
-    }
-
-    fn pollAndService(self: *TrackedLoop) !?connect_events.RunOutcome {
-        const want_in = !self.stdin_eof and self.eof_outcome == null and
-            self.outbound.pending().len < connect_wire.outbound_max / 2;
-        const want_out = self.pending_out != null;
-        const sock_ev: i16 = (if (self.pending_out == null and self.eof_outcome == null)
-            @as(i16, posix.POLL.IN)
-        else
-            0) | (if (self.outbound.pending().len > 0) @as(i16, posix.POLL.OUT) else 0);
-        const in_fd = if (want_in and !self.stdin_unpoll) self.stdin_fd else -1;
-        const out_fd = if (want_out and !self.stdout_unpoll) self.stdout_fd else -1;
-        var fds = [_]posix.pollfd{
-            .{ .fd = in_fd, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (sock_ev != 0) self.client.fd else -1, .events = sock_ev, .revents = 0 },
-            .{ .fd = out_fd, .events = posix.POLL.OUT, .revents = 0 },
-        };
-        _ = try posix.poll(&fds, if (want_out and self.stdout_unpoll) 0 else 100);
-        if (want_in and self.stdin_unpoll) fds[0].revents = posix.POLL.IN;
-        if (want_out and self.stdout_unpoll) fds[2].revents = posix.POLL.OUT;
-        if ((fds[2].revents & (posix.POLL.ERR | posix.POLL.HUP)) != 0) return error.OutputClosed;
-        if ((fds[2].revents & (posix.POLL.OUT | posix.POLL.NVAL)) != 0) {
-            try flushStdout(self.allocator, self.stdout_fd, &self.pending_out, &self.sent_out);
-        }
-        if (try stepSocket(self.client, &self.outbound, fds[1].revents, sock_ev)) |out| return out;
-        if ((fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
-            return stepStdin(
-                self.allocator,
-                self.stdin_fd,
-                self.state,
-                &self.outbound,
-                self.detach_key,
-                self.read_only,
-                self.piped,
-                &self.stdin_eof,
-                &self.eof_outcome,
-            );
-        }
-        return null;
-    }
-};
-
-fn drainBuffered(
-    allocator: std.mem.Allocator,
-    client: *rpc.RpcClient,
-    state: *connect_events.RunState,
-    pending_out: *?[]u8,
-    eof_outcome: *?connect_events.RunOutcome,
-) !void {
-    while (client.reader.hasBufferedLine()) {
-        const line = (try client.reader.nextBufferedLineAlloc(allocator, rpc.rpc_line_max)).?;
-        defer allocator.free(line);
-        if (try connect_events.handleServerLine(allocator, line, state, pending_out, client.io)) |out| {
-            eof_outcome.* = out;
-        }
-        if (pending_out.* != null or eof_outcome.* != null) break;
-    }
-}
-
-fn maybeQueueResize(
-    allocator: std.mem.Allocator,
-    state: *connect_events.RunState,
-    outbound: *connect_terminal.WriteQueue,
-    stdout_fd: posix.fd_t,
-    stdin_fd: posix.fd_t,
-) !void {
-    const size = connect_terminal.currentTerminalSize(stdout_fd, stdin_fd) orelse return;
-    assert(size.rows > 0 and size.cols > 0);
-    try state.queue(allocator, outbound, "session.resize", .{
-        .sessionId = state.pane_id,
-        .rows = size.rows,
-        .cols = size.cols,
+        .io = client.io,
     });
-}
-
-fn flushStdout(
-    allocator: std.mem.Allocator,
-    stdout_fd: posix.fd_t,
-    pending_out: *?[]u8,
-    sent_out: *usize,
-) !void {
-    const bytes = pending_out.* orelse return;
-    const n = sys.write(stdout_fd, bytes[sent_out.*..]) catch |err| switch (err) {
-        error.WouldBlock => 0,
-        else => return err,
-    };
-    sent_out.* += n;
-    assert(sent_out.* <= bytes.len);
-    if (sent_out.* == bytes.len) {
-        allocator.free(bytes);
-        pending_out.* = null;
-        sent_out.* = 0;
-    }
-}
-
-fn stepSocket(
-    client: *rpc.RpcClient,
-    outbound: *connect_terminal.WriteQueue,
-    revents: i16,
-    sock_ev: i16,
-) !?connect_events.RunOutcome {
-    const hup = (revents & posix.POLL.HUP) != 0;
-    if ((sock_ev & posix.POLL.IN) != 0 and (revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
-        const filled = client.reader.fillOnce(client.fd) catch |err| switch (@as(anyerror, err)) {
-            error.ConnectionClosed, error.ConnectionResetByPeer => return .connection_lost,
-            else => return err,
-        };
-        switch (filled) {
-            .data => {},
-            .eof => return .connection_lost,
-            .would_block => if (hup) return .connection_lost,
-        }
-    } else if ((revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
-        return .connection_lost;
-    }
-    if ((revents & posix.POLL.OUT) != 0) {
-        outbound.flush(client.fd) catch |err| switch (err) {
-            error.BrokenPipe, error.ConnectionResetByPeer => {
-                outbound.bytes.clearRetainingCapacity();
-                outbound.sent = 0;
-            },
-            else => return err,
-        };
-    }
-    return null;
-}
-
-fn stepStdin(
-    allocator: std.mem.Allocator,
-    stdin_fd: posix.fd_t,
-    state: *connect_events.RunState,
-    outbound: *connect_terminal.WriteQueue,
-    detach_key: ?u8,
-    read_only: bool,
-    piped: bool,
-    stdin_eof: *bool,
-    eof_outcome: *?connect_events.RunOutcome,
-) !?connect_events.RunOutcome {
-    var buf: [4096]u8 = undefined;
-    switch (try connect_terminal.readStdinChunk(stdin_fd, &buf)) {
-        .again => return null,
-        .eof => {
-            if (!piped) return .exited;
-            stdin_eof.* = true;
-            return null;
-        },
-        .bytes => |bytes| {
-            assert(bytes.len > 0);
-            const chord = if (detach_key) |k| std.mem.indexOfScalar(u8, bytes, k) else null;
-            const input = bytes[0 .. chord orelse bytes.len];
-            if (!read_only and input.len > 0) {
-                try state.queueSend(allocator, outbound, input);
-            }
-            if (chord != null) {
-                try state.queue(allocator, outbound, "client.detach", .{ .clientId = state.client_id });
-                eof_outcome.* = .detached;
-            }
-            return null;
-        },
-    }
 }
 
 test "runTrackedLoop updates generation and next_offset and enforces read-only detach" {
@@ -529,4 +321,83 @@ test "runTrackedLoop updates generation and next_offset and enforces read-only d
     defer alloc.free(sent);
     // Read-only must NOT have sent session.send for "ignored", only client.detach!
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"client.detach\"") != null);
+}
+
+test "tracked loop drains a fragmented 64 KiB switch replay exactly once before live output and exit" {
+    const a = std.testing.allocator;
+    var reader: @import("../rpc_line_reader.zig").LineReader = .{};
+    defer reader.deinit();
+    var state: connect_events.RunState = .{ .pane_id = "old", .client_id = "c", .generation = 0, .next_offset = 0 };
+    defer if (state.switched_pane) |pane| a.free(pane);
+    defer state.pending_sends.deinit(a);
+    var loop: @import("../connect/run_loop.zig").RunLoop = .{
+        .reader = &reader,
+        .allocator = a,
+        .stdin_fd = -1,
+        .stdout_fd = -1,
+        .socket_fd = -1,
+        .options = .{ .pane_id = "old", .tracked = &state, .io = test_io },
+        .state = state,
+        .bootstrap_lines = &.{},
+        .stdin_unpollable = false,
+        .stdout_unpollable = false,
+    };
+    defer loop.deinit();
+    const bytes = try a.alloc(u8, 65536);
+    defer a.free(bytes);
+    @memset(bytes, 'x');
+    const b64 = try connect_wire.base64Encode(a, bytes);
+    defer a.free(b64);
+    const frames = try std.fmt.allocPrint(
+        a,
+        "{{\"method\":\"client_switched\",\"params\":{{\"clientId\":\"c\",\"paneId\":\"new\"," ++
+            "\"generation\":1,\"replayEndOffset\":65536,\"replayBase64\":\"{s}\"}}}}\n" ++
+            "{{\"method\":\"pane_output\",\"params\":{{\"pane_id\":\"new\"," ++
+            "\"offset\":65536,\"data_base64\":\"IQ==\"}}}}\n" ++
+            "{{\"method\":\"session_exited\",\"params\":{{\"session_id\":\"new\"}}}}\n",
+        .{b64},
+    );
+    defer a.free(frames);
+    var cursor: usize = 0;
+    while (cursor < frames.len) {
+        const n = @min(reader.buffer.len, frames.len - cursor);
+        @memcpy(reader.buffer[0..n], frames[cursor..][0..n]);
+        reader.start = 0;
+        reader.end = n;
+        cursor += n;
+        try loop.drainLines();
+        if (cursor < frames.len) try std.testing.expect(reader.start == reader.end);
+    }
+    try std.testing.expectEqualStrings(bytes, loop.pending_output.?);
+    a.free(loop.pending_output.?);
+    loop.pending_output = null;
+    try loop.drainLines();
+    try std.testing.expectEqualStrings("!", loop.pending_output.?);
+    a.free(loop.pending_output.?);
+    loop.pending_output = null;
+    try loop.drainLines();
+    try std.testing.expectEqual(@as(?connect_events.RunOutcome, .session_ended), loop.eof_outcome);
+    try std.testing.expectEqual(@as(?u64, 65537), loop.state.next_offset);
+}
+
+test "remote attach omits local cwd from both creation paths" {
+    const a = std.testing.allocator;
+    const pair = try sys.socketPair();
+    defer sys.close(pair[1]);
+    var client = rpc.RpcClient.initFromFd(a, test_io, pair[0]);
+    defer client.deinit();
+    try sys.sendAll(pair[1], "{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"PaneNotFound\"}}\n" ++
+        "{\"id\":2,\"result\":{\"paneId\":\"p\"}}\n" ++
+        "{\"id\":3,\"result\":{\"paneId\":\"p\",\"clientId\":\"c\",\"exited\":true}}\n");
+    const resp = try attachOrCreate(&client, .{ .target = "work", .remote = true }, .{ .rows = 24, .cols = 80 });
+    defer resp.deinit(a);
+    try std.testing.expect(attachExited(resp));
+    var reader: @import("../rpc_line_reader.zig").LineReader = .{};
+    defer reader.deinit();
+    for ([_][]const u8{ "createIfMissing", "session.create", "client.attach" }) |key| {
+        const frame = try reader.readLineAlloc(a, pair[1], 4096);
+        defer a.free(frame);
+        try std.testing.expect(std.mem.indexOf(u8, frame, key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "\"cwd\"") == null);
+    }
 }

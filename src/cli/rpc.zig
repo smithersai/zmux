@@ -57,6 +57,23 @@ pub const Response = struct {
     }
 };
 
+/// Match the wait engine's saturating clock conversion.
+pub fn waitDuration(timeout_ms: u64) i64 {
+    return @intCast(@min(timeout_ms, std.math.maxInt(i64) / 2));
+}
+
+/// Include time to transmit the daemon's answer, even on long waits.
+pub fn operationTimeout(timeout_ms: u64) i64 {
+    return waitDuration(timeout_ms) + 5000;
+}
+
+test "operation transport deadline follows requests past ten minutes" {
+    for ([_]u64{ 595000, 600000, 900000 }) |ms| {
+        try std.testing.expectEqual(@as(i64, @intCast(ms + 5000)), operationTimeout(ms));
+    }
+    try std.testing.expect(operationTimeout(std.math.maxInt(u64)) > std.math.maxInt(i64) / 2);
+}
+
 /// Monotonic deadline for one RPC request/response exchange.
 pub const Deadline = struct {
     io: std.Io,
@@ -89,6 +106,14 @@ pub const RpcClient = struct {
     fd: posix.fd_t,
     reader: LineReader = .{},
     next_id: u32 = 1,
+    subscription_start: ?*std.ArrayList(u8) = null,
+
+    /// Preserve early notifications from daemons that subscribe before replying.
+    pub fn subscribe(self: *RpcClient, params: []const u8, early: *std.ArrayList(u8)) !Response {
+        self.subscription_start = early;
+        defer self.subscription_start = null;
+        return self.callRawParams("events.subscribe", params, default_timeout_ms);
+    }
 
     /// Wrap an already-connected socket descriptor (e.g. from `socketPair` in tests).
     pub fn initFromFd(allocator: std.mem.Allocator, io: std.Io, fd: posix.fd_t) RpcClient {
@@ -167,7 +192,8 @@ pub const RpcClient = struct {
             error.BrokenPipe, error.ConnectionResetByPeer => {},
             else => return err,
         };
-        return readResponse(self.allocator, &self.reader, self.fd, id, dl) catch |err| switch (err) {
+        const result = readResponseBuffering(self.allocator, &self.reader, self.fd, id, dl, self.subscription_start);
+        return result catch |err| switch (err) {
             error.ReadTimeout => return help.diagnostic(self.io, "timed out waiting for {s}", .{operation}),
             else => return err,
         };
@@ -409,11 +435,22 @@ pub fn readResponse(
     expected_id: u32,
     dl: Deadline,
 ) !Response {
+    return readResponseBuffering(allocator, reader, fd, expected_id, dl, null);
+}
+
+fn readResponseBuffering(
+    allocator: std.mem.Allocator,
+    reader: *LineReader,
+    fd: posix.fd_t,
+    expected_id: u32,
+    dl: Deadline,
+    early: ?*std.ArrayList(u8),
+) !Response {
     assert(fd >= 0);
     while (dl.remainingMs() > 0) {
         const line = try reader.readLineAllocTimeout(allocator, dl.io, fd, rpc_line_max, dl.timeout());
         errdefer allocator.free(line);
-        if (!connect_wire.mayHaveKey(line, "\"id\"")) {
+        if (early == null and !connect_wire.mayHaveKey(line, "\"id\"")) {
             allocator.free(line);
             continue;
         }
@@ -429,6 +466,12 @@ pub fn readResponse(
             const matched_id = (id == .integer and id.integer == expected_id);
             const null_err = (id == .null and connect_wire.jsonField(parsed.value, "error") == .object);
             if (matched_id or null_err) return .{ .line = line, .parsed = parsed };
+        } else if (early) |buffer| {
+            errdefer parsed.deinit();
+            if (connect_wire.jsonObjectString(parsed.value, "method") != null) {
+                if (line.len > rpc_line_max - buffer.items.len) return error.MessageTooLarge;
+                try buffer.appendSlice(allocator, line);
+            }
         }
         parsed.deinit();
         allocator.free(line);

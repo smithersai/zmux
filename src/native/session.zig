@@ -72,6 +72,7 @@ pub const NativeSession = struct {
     pid_watched: bool = false,
     scrollback: buffer.ScrollbackBuffer,
     vt: vt_mod.Terminal,
+    exec_watch: ?*wait_mod.ExecWatch = null,
     recorder: recording.Recorder = .{},
     /// Signaled under `mutex` on PTY output, OSC updates, stopInput, and exit.
     state_changed: std.Io.Condition = .init,
@@ -145,6 +146,7 @@ pub const NativeSession = struct {
     };
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io, opts: NativeSessionOptions) !*NativeSession {
+        if (!vt_mod.grid.validSize(opts.rows, opts.cols)) return error.InvalidDimensions;
         const native = try allocator.create(NativeSession);
         errdefer allocator.destroy(native);
 
@@ -204,6 +206,9 @@ pub const NativeSession = struct {
         native.setState(.running);
         native.foreground_tracker.commit(handle.child_pid);
         if (root.spawn_reader_hook) |hook| try hook(handle.child_pid);
+        // Publish the thread handle before the reader can retire it.
+        native.mutex.lockUncancelable(io);
+        defer native.mutex.unlock(io);
         native.reader_thread = try std.Thread.spawn(.{}, reader.readerLoop, .{native});
         return native;
     }
@@ -272,12 +277,17 @@ pub const NativeSession = struct {
         self.stopForOwnerRelease();
         self.reader_stop.store(true, .seq_cst);
         self.wakeReader();
-        if (self.reader_thread) |thread| thread.join();
+        self.mutex.lockUncancelable(self.io);
+        while (!self.reader_finished.load(.seq_cst)) self.state_changed.waitUncancelable(self.io, &self.mutex);
+        self.mutex.unlock(self.io);
         freeResources(self);
     }
 
     /// Wake the background reader thread out of `Reactor.wait`.
     pub fn wakeReader(self: *NativeSession) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.reader_finished.load(.seq_cst)) return;
         self.reactor.wake() catch |err| log.debug("native_reactor_wake_failed", .{ .err = err });
     }
 
@@ -360,6 +370,8 @@ pub const NativeSession = struct {
     pub const writeInfoJsonFields = vt_bridge.writeInfoJsonFields;
     pub const infoJson = vt_bridge.infoJson;
     pub const screenJson = screen.screenJson;
+    pub const captureCells = screen.captureCells;
+    pub const restoreSnapshot = vt_bridge.restoreSnapshot;
     pub const cellsJson = screen.cellsJson;
     pub const plainText = vt_bridge.plainText;
     pub const ansiRestore = vt_bridge.ansiRestore;
@@ -371,7 +383,9 @@ pub const NativeSession = struct {
     pub const stopRecording = recording.stopRecording;
     pub const recordingStatus = recording.recordingStatus;
     pub const exportAsciicast = recording.exportAsciicast;
+    pub const exportRecordingLimited = recording.exportRecordingLimited;
     pub const waitCondition = wait_mod.waitCondition;
+    pub const execWithPeer = wait_mod.execWithPeer;
     pub const execInPane = wait_mod.execInPane;
     pub const terminate = control.terminate;
     pub const stopForOwnerRelease = control.stopForOwnerRelease;
@@ -394,10 +408,7 @@ pub fn freeResources(self: *NativeSession) void {
     assert(self.ref_count.load(.seq_cst) == 0);
     self.recorder.deinit(self.allocator);
     self.vt.deinit();
-    self.reactor.deinit();
     self.handle.close();
-    sys.close(self.stop_pipe[0]);
-    sys.close(self.stop_pipe[1]);
     self.scrollback.deinit();
     self.allocator.free(self.id);
     self.allocator.free(self.title_value);

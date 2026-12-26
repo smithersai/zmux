@@ -87,6 +87,7 @@ pub const OscState = struct {
     last_command_exit: ?i32 = null,
     /// Monotonic counter incremented on each OSC 133;C command start.
     command_seq: u64 = 0,
+    completion_seq: u64 = 0,
     /// Current agent semantic status (OSC 7501 / OSC 9;4 / OSC 777).
     agent_status: AgentStatus = .unknown,
     /// Number of dynamic OSC updates dropped due to allocator OOM.
@@ -239,6 +240,7 @@ pub const OscState = struct {
                 self.command_seq += 1;
             },
             'D' => {
+                self.completion_seq +%= 1;
                 self.prompt_state = .unknown;
                 const code_end = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
                 const code_slice = rest[0..code_end];
@@ -481,7 +483,9 @@ test "OSC 133 shell integration, OSC 7501/9/777 status, and EventCallback" {
     osc.handle("133;A", cb);
     osc.handle("133;B", cb);
     osc.handle("133;C", cb);
+    const during = osc.completion_seq;
     osc.handle("133;D;42", cb);
+    try std.testing.expectEqual(during + 1, osc.completion_seq);
     try std.testing.expectEqual(@as(u64, 1), osc.command_seq);
     try std.testing.expectEqual(@as(?i32, 42), osc.last_command_exit);
     try std.testing.expectEqual(PromptState.unknown, osc.prompt_state);

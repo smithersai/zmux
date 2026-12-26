@@ -48,8 +48,8 @@ pub const catalog = [_]ToolSpec{
             "\"name\":{\"type\":\"string\",\"description\":\"Optional session name\"}," ++
             "\"command\":{\"type\":\"string\",\"description\":\"Optional command to run\"}," ++
             "\"cwd\":{\"type\":\"string\",\"description\":\"Initial working directory\"}," ++
-            "\"rows\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535}," ++
-            "\"cols\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535}" ++
+            "\"rows\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512}," ++
+            "\"cols\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512}" ++
             "},\"additionalProperties\":false}",
     },
     .{
@@ -182,6 +182,46 @@ pub fn formatToolOutcomeJson(allocator: std.mem.Allocator, outcome: ToolOutcome)
     return out.toOwnedSlice();
 }
 
+/// Apply the catalog's closed object schema before any daemon connection.
+/// Only the fixed, small tool schemas are parsed into this scratch space.
+pub fn validateArguments(kind: ToolKind, args: std.json.Value) ToolArgError!void {
+    const spec = for (catalog) |entry| {
+        if (entry.kind == kind) break entry;
+    } else return error.UnknownTool;
+    var buf: [16384]u8 = undefined;
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    const schema = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), spec.input_schema_json, .{}) catch
+        return error.InvalidArguments;
+    if (schema.object.get("required")) |required| {
+        for (required.array.items) |key| {
+            if (connect_wire.jsonField(args, key.string) == .null) return error.InvalidArguments;
+        }
+    }
+    if (args == .null) return; // omitted no-argument object
+    if (args != .object) return error.InvalidArguments;
+    const fields = schema.object.get("properties").?.object;
+    var it = args.object.iterator();
+    while (it.next()) |field| {
+        const rule = fields.get(field.key_ptr.*) orelse return error.InvalidArguments;
+        const value = field.value_ptr.*;
+        const ty = rule.object.get("type").?.string;
+        if (std.mem.eql(u8, ty, "string")) {
+            if (value != .string) return error.InvalidArguments;
+            if (rule.object.get("minLength") != null and value.string.len == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, ty, "boolean")) {
+            if (value != .bool) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, ty, "integer")) {
+            if (value != .integer or value.integer < rule.object.get("minimum").?.integer)
+                return error.InvalidArguments;
+            if (rule.object.get("maximum")) |max| {
+                if (value.integer > max.integer) return error.InvalidArguments;
+            }
+        } else return error.InvalidArguments;
+    }
+    if (kind == .signal and args_mod.normalizeSignal(args.object.get("signal").?.string) == null)
+        return error.InvalidArguments;
+}
+
 /// Validate `arguments` and execute `kind` against an open `RpcClient`.
 pub fn executeOnClient(
     allocator: std.mem.Allocator,
@@ -190,7 +230,7 @@ pub fn executeOnClient(
     arguments: std.json.Value,
 ) !ToolOutcome {
     assert(client.fd >= 0);
-    if (arguments != .object and arguments != .null) return error.InvalidArguments;
+    try validateArguments(kind, arguments);
     return switch (kind) {
         .list_sessions => callAndPack(allocator, client, "session.list", .{}, rpc.default_timeout_ms),
         .create_session => execCreate(allocator, client, arguments),
@@ -205,9 +245,7 @@ pub fn executeOnClient(
 }
 
 fn requiredTarget(arguments: std.json.Value) ToolArgError![]const u8 {
-    const val = connect_wire.jsonObjectString(arguments, "target") orelse
-        connect_wire.jsonObjectString(arguments, "sessionId") orelse
-        connect_wire.jsonObjectString(arguments, "paneId") orelse return error.InvalidArguments;
+    const val = connect_wire.jsonObjectString(arguments, "target") orelse return error.InvalidArguments;
     if (val.len == 0) return error.InvalidArguments;
     assert(val.len > 0);
     return val;
@@ -227,7 +265,7 @@ fn optionalDimension(arguments: std.json.Value, key: []const u8) ToolArgError!?u
     assert(key.len > 0);
     const field = connect_wire.jsonField(arguments, key);
     if (field == .null) return null;
-    if (field != .integer or field.integer < 1 or field.integer > 65535) return error.InvalidArguments;
+    if (field != .integer or field.integer < 1 or field.integer > 512) return error.InvalidArguments;
     return @intCast(field.integer);
 }
 
@@ -326,7 +364,7 @@ fn execReadScreen(allocator: std.mem.Allocator, client: *rpc.RpcClient, args: st
 fn execWait(allocator: std.mem.Allocator, client: *rpc.RpcClient, args: std.json.Value) !ToolOutcome {
     const target = try requiredTarget(args);
     const timeout_ms = (try optionalU64(args, "timeoutMs", 1)) orelse 30_000;
-    const rpc_timeout: i64 = @intCast(@min(timeout_ms +| 5_000, 600_000));
+    const rpc_timeout: i64 = rpc.operationTimeout(timeout_ms);
     return callAndPack(allocator, client, "pane.wait", .{
         .paneId = target,
         .pattern = connect_wire.jsonObjectString(args, "pattern"),
@@ -342,7 +380,7 @@ fn execPaneCommand(allocator: std.mem.Allocator, client: *rpc.RpcClient, args: s
     const cmd = connect_wire.jsonObjectString(args, "command") orelse return error.InvalidArguments;
     if (cmd.len == 0) return error.InvalidArguments;
     const timeout_ms = (try optionalU64(args, "timeoutMs", 1)) orelse 30_000;
-    const rpc_timeout: i64 = @intCast(@min(timeout_ms +| 5_000, 600_000));
+    const rpc_timeout: i64 = rpc.operationTimeout(timeout_ms);
     return callAndPack(allocator, client, "pane.exec", .{
         .paneId = target,
         .command = cmd,

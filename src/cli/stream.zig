@@ -100,9 +100,12 @@ pub fn runEvents(client: *rpc.RpcClient, panes_csv: ?[]const u8, out_fd: posix.f
     const params_json = try buildSubscribeParams(client.allocator, panes_csv);
     defer client.allocator.free(params_json);
 
-    const resp = try client.callRawParams("events.subscribe", params_json, rpc.default_timeout_ms);
+    var early: std.ArrayList(u8) = .empty;
+    defer early.deinit(client.allocator);
+    const resp = try client.subscribe(params_json, &early);
     defer resp.deinit(client.allocator);
     if (resp.rpcError()) |err| return help.reportRpcError(client.io, err);
+    if (early.items.len > 0) try connect_terminal.writeAllFd(out_fd, early.items);
 
     while (true) {
         const line = client.readLineTimeout(null) catch |err| switch (err) {
@@ -142,6 +145,7 @@ pub fn buildSubscribeParams(allocator: std.mem.Allocator, panes_csv: ?[]const u8
 pub fn runCaptureFollow(
     client: *rpc.RpcClient,
     target: []const u8,
+    lines: usize,
     json: bool,
     out_fd: posix.fd_t,
 ) !void {
@@ -156,11 +160,9 @@ pub fn runCaptureFollow(
 
     const pane_id = try connect_wire.requiredString(attach.result(), "paneId");
     const client_id = try connect_wire.requiredString(attach.result(), "clientId");
-    if (json) {
-        try connect_terminal.writeAllFd(out_fd, attach.line);
-    } else {
-        try connect_terminal.replayScrollback(client.allocator, attach.result(), out_fd);
-    }
+    try writeInitialReplay(client.allocator, attach, lines, json, out_fd);
+    const exited = connect_wire.jsonField(attach.result(), "exited");
+    if (exited == .bool and exited.bool) return;
 
     var state: connect_events.RunState = .{
         .pane_id = pane_id,
@@ -172,6 +174,37 @@ pub fn runCaptureFollow(
     defer state.pending_sends.deinit(client.allocator);
 
     try streamFollowLoop(client, &state, json, out_fd);
+}
+
+fn writeInitialReplay(a: std.mem.Allocator, attach: rpc.Response, lines: usize, json: bool, fd: posix.fd_t) !void {
+    const bytes = (try connect_wire.decodeReplay(a, attach.result())) orelse {
+        if (json) try connect_terminal.writeAllFd(fd, attach.line);
+        return;
+    };
+    defer a.free(bytes);
+    const view = @import("../buffer/capture.zig").RingView{ .data = bytes, .start = 0, .len = bytes.len };
+    const from = if (lines == 0 or bytes.len == 0) bytes.len else view.lastLinesStart(lines, bytes.len, 0);
+    if (!json) return connect_terminal.writeAllFd(fd, bytes[from..]);
+    if (from == 0) return connect_terminal.writeAllFd(fd, attach.line);
+    const b64 = try connect_wire.base64Encode(a, bytes[from..]);
+    defer a.free(b64);
+    const result = attach.result();
+    const replay = result.object.getPtr("replayBase64") orelse return error.InvalidResponse;
+    const previous = replay.*;
+    defer replay.* = previous;
+    replay.* = .{ .string = b64 };
+    const start = result.object.getPtr("replayStartOffset");
+    const old_start: std.json.Value = if (start) |v| v.* else .null;
+    defer if (start) |v| {
+        v.* = old_start;
+    };
+    if (start) |v| {
+        if (v.* == .integer) v.integer +|= @intCast(from);
+    }
+    const line = try protocol.jsonValueAlloc(a, attach.parsed.value);
+    defer a.free(line);
+    try connect_terminal.writeAllFd(fd, line);
+    try connect_terminal.writeAllFd(fd, "\n");
 }
 
 fn streamFollowLoop(
@@ -198,16 +231,30 @@ fn streamFollowLoop(
     }
 }
 
+// Validate EOF before dispatch so a rejected command sends no partial input.
+fn readSendInput(allocator: std.mem.Allocator, fd: posix.fd_t) ![]u8 {
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(allocator);
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const remaining = max_stdin_send_bytes - input.items.len;
+        const n = try posix.read(fd, buf[0..@min(buf.len, remaining + 1)]);
+        if (n == 0) return input.toOwnedSlice(allocator);
+        if (n > remaining) return error.InputTooLarge;
+        try input.appendSlice(allocator, buf[0..n]);
+    }
+}
+
 /// Read all bytes from `in_fd` (up to `max_stdin_send_bytes`) and forward via `session.send`.
 pub fn sendFromFd(client: *rpc.RpcClient, target: []const u8, in_fd: posix.fd_t, enter: bool) !void {
     assert(target.len > 0 and in_fd >= 0);
-    var total: usize = 0;
-    var buf: [16 * 1024]u8 = undefined;
-    while (total < max_stdin_send_bytes) {
-        const n = try posix.read(in_fd, &buf);
-        if (n == 0) break;
-        total += n;
-        const b64 = try connect_wire.base64Encode(client.allocator, buf[0..n]);
+    const input = try readSendInput(client.allocator, in_fd);
+    defer client.allocator.free(input);
+    var remaining = input;
+    while (remaining.len != 0) {
+        const chunk = remaining[0..@min(remaining.len, 16 * 1024)];
+        remaining = remaining[chunk.len..];
+        const b64 = try connect_wire.base64Encode(client.allocator, chunk);
         defer client.allocator.free(b64);
         const resp = try client.call("session.send", .{
             .sessionId = target,
@@ -280,7 +327,7 @@ fn pollWaitLoop(
     acc: *std.ArrayList(u8),
     out_fd: posix.fd_t,
 ) !void {
-    const end_ms = sys.monotonicMs() + @as(i64, @intCast(parsed.timeout_ms));
+    const end_ms = sys.monotonicMs() + rpc.waitDuration(parsed.timeout_ms);
     var last_activity = sys.monotonicMs();
     while (true) {
         const now = sys.monotonicMs();
@@ -290,7 +337,7 @@ fn pollWaitLoop(
         }
         var wait_ms = end_ms - now;
         if (parsed.idle_ms) |idle| {
-            const idle_rem = (last_activity + @as(i64, @intCast(idle))) - now;
+            const idle_rem = (last_activity + rpc.waitDuration(idle)) - now;
             if (idle_rem <= 0) return emitWaitResult(client.allocator, parsed.json, true, "idle", out_fd);
             wait_ms = @min(wait_ms, idle_rem);
         }
@@ -383,8 +430,9 @@ test "runEvents subscribes and streams NDJSON notifications verbatim" {
 
     try sys.sendAll(
         pair[1],
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"all\":true,\"panes\":[\"*\"]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"method\":\"pane_bell\",\"params\":{\"pane_id\":\"p1\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"pane_bell\",\"params\":{\"pane_id\":\"p1\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"all\":true,\"panes\":[\"*\"]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"method\":\"pane_bell\",\"params\":{\"pane_id\":\"p2\"}}\n",
     );
     _ = std.c.shutdown(pair[1], 1);
 
@@ -395,6 +443,8 @@ test "runEvents subscribes and streams NDJSON notifications verbatim" {
     var buf: [256]u8 = undefined;
     const n = try posix.read(out[0], &buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"pane_bell\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "p1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "p2") != null);
 }
 
 test "waitFallback matches pattern from replay and handles exit" {
@@ -420,4 +470,76 @@ test "waitFallback matches pattern from replay and handles exit" {
     var buf: [128]u8 = undefined;
     const n = try posix.read(out[0], &buf);
     try std.testing.expectEqualStrings("{\"matched\":true,\"reason\":\"pattern\"}\n", buf[0..n]);
+}
+
+test "capture follow on an exited pane limits replay and returns while socket stays open" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "b\n", "a\nb\n" }, 0..) |expected, lines| {
+        const pair = try sys.socketPair();
+        defer sys.close(pair[1]);
+        var client = rpc.RpcClient.initFromFd(a, test_io, pair[0]);
+        defer client.deinit();
+        const out = try sys.pipe();
+        defer sys.close(out[0]);
+        try sys.sendAll(pair[1], "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"paneId\":\"p\",\"clientId\":\"c\"," ++
+            "\"replayBase64\":\"YQpiCg==\",\"replayStartOffset\":10,\"replayEndOffset\":14,\"exited\":true}}\n");
+        const result = runCaptureFollow(&client, "p", lines, false, out[1]);
+        sys.close(out[1]);
+        try result;
+        var buf: [32]u8 = undefined;
+        const n = try posix.read(out[0], &buf);
+        try std.testing.expectEqualStrings(expected, buf[0..n]);
+    }
+}
+
+test "stdin accepts exactly four MiB and rejects an extra byte even with short reads" {
+    const Writer = struct {
+        fn run(fd: posix.fd_t, count: usize) void {
+            defer sys.close(fd);
+            var data: [7999]u8 = undefined;
+            @memset(&data, 'x');
+            var left = count;
+            while (left > 0) {
+                const n = @min(data.len, left);
+                sys.writeAll(fd, data[0..n]) catch return;
+                left -= n;
+            }
+        }
+    };
+    for ([_]usize{ max_stdin_send_bytes, max_stdin_send_bytes + 1 }) |size| {
+        const pipe = try sys.pipe();
+        const writer = try std.Thread.spawn(.{}, Writer.run, .{ pipe[1], size });
+        defer writer.join();
+        defer sys.close(pipe[0]);
+        const read = readSendInput(std.testing.allocator, pipe[0]);
+        if (size == max_stdin_send_bytes) {
+            const bytes = try read;
+            defer std.testing.allocator.free(bytes);
+            try std.testing.expectEqual(size, bytes.len);
+        } else try std.testing.expectError(error.InputTooLarge, read);
+    }
+}
+
+test "capture follow JSON trims replay but retains the original live offset" {
+    const a = std.testing.allocator;
+    const pair = try sys.socketPair();
+    defer sys.close(pair[1]);
+    var client = rpc.RpcClient.initFromFd(a, test_io, pair[0]);
+    defer client.deinit();
+    const out = try sys.pipe();
+    defer sys.close(out[0]);
+    defer sys.close(out[1]);
+    try sys.sendAll(pair[1], "{\"id\":1,\"result\":{\"paneId\":\"p\",\"clientId\":\"c\"," ++
+        "\"replayBase64\":\"YQpiCg==\",\"replayStartOffset\":10,\"replayEndOffset\":14,\"exited\":true}}\n");
+    try runCaptureFollow(&client, "p", 1, true, out[1]);
+    var reader: @import("../rpc_line_reader.zig").LineReader = .{};
+    defer reader.deinit();
+    const line = try reader.readLineAlloc(a, out[0], 4096);
+    defer a.free(line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+    defer parsed.deinit();
+    const result = connect_wire.jsonField(parsed.value, "result");
+    try std.testing.expectEqualStrings("Ygo=", connect_wire.jsonObjectString(result, "replayBase64").?);
+    try std.testing.expectEqual(@as(?u64, 12), connect_wire.jsonUnsigned(result, "replayStartOffset"));
+    try std.testing.expectEqual(@as(?u64, 14), connect_wire.jsonUnsigned(result, "replayEndOffset"));
 }

@@ -2,7 +2,7 @@
 //! execution (`pane.exec`) for `NativeSession`, with zero busy-spinning.
 
 const std = @import("std");
-const protocol = @import("../protocol.zig");
+const exec = @import("exec.zig");
 const vt_mod = @import("../vt.zig");
 const sys = @import("../sys.zig");
 const session = @import("session.zig");
@@ -16,7 +16,10 @@ const wait_scan_max_bytes: usize = 256 * 1024;
 /// Upper bound on regex backtracking steps per call to prevent ReDoS.
 const regex_max_steps: usize = 100_000;
 /// Maximum captured output bytes returned by `pane.exec`.
-pub const exec_capture_max_bytes: usize = 2 * 1024 * 1024;
+pub const exec_capture_max_bytes = exec.exec_capture_max_bytes;
+pub const ExecWatch = exec.ExecWatch;
+pub const execInPane = exec.execInPane;
+pub const execWithPeer = exec.execWithPeer;
 
 /// Why `NativeSession.waitCondition` resolved.
 pub const WaitReason = enum {
@@ -48,6 +51,8 @@ pub const WaitOptions = struct {
     from_offset: ?u64 = null,
     /// Optional external stop flag (e.g. server shutdown / closed connection).
     stop_flag: ?*const std.atomic.Value(bool) = null,
+    peer_fd: ?sys.fd_t = null,
+    execution: ?*ExecWatch = null,
 };
 
 /// Owned outcome of `NativeSession.waitCondition`.
@@ -84,8 +89,6 @@ pub const ExecResult = struct {
     }
 };
 
-var exec_nonce_counter: std.atomic.Value(u64) = .init(1);
-
 /// Wait on `self.state_changed` until any requested condition in `opts` is met
 /// or `opts.timeout_ms` elapses. Performs zero busy-spinning.
 pub fn waitCondition(self: *NativeSession, allocator: Allocator, opts: WaitOptions) !WaitResult {
@@ -98,7 +101,7 @@ pub fn waitCondition(self: *NativeSession, allocator: Allocator, opts: WaitOptio
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
-    const initial_cmd_seq = self.vt.osc.command_seq;
+    const initial_cmd_seq = self.vt.osc.completion_seq;
     while (true) {
         if (try checkConditionsLocked(self, allocator, opts, start_ms, initial_cmd_seq)) |res| {
             return res;
@@ -106,7 +109,7 @@ pub fn waitCondition(self: *NativeSession, allocator: Allocator, opts: WaitOptio
         const now_ms = session.monotonicMs(self);
         const stopped = self.input_stopped.load(.seq_cst) or
             (opts.stop_flag != null and opts.stop_flag.?.load(.seq_cst));
-        if (stopped or now_ms >= deadline_ms) {
+        if (stopped or now_ms >= deadline_ms or disconnected(opts.peer_fd)) {
             return buildResultLocked(self, allocator, false, .timeout, null);
         }
         const sleep_ms = nextWakeMsLocked(self, opts, start_ms, now_ms, deadline_ms);
@@ -120,6 +123,15 @@ pub fn waitCondition(self: *NativeSession, allocator: Allocator, opts: WaitOptio
     }
 }
 
+fn disconnected(peer: ?sys.fd_t) bool {
+    // Register read interest on both poll backends, but never consume
+    // pipelined requests or mistake ordinary data for cancellation.
+    const poll = std.posix.POLL;
+    var fds = [_]std.posix.pollfd{.{ .fd = peer orelse return false, .events = poll.IN, .revents = 0 }};
+    _ = sys.poll(&fds, 0) catch return true;
+    return fds[0].revents & (poll.HUP | poll.ERR | poll.NVAL) != 0;
+}
+
 fn nextWakeMsLocked(
     self: *const NativeSession,
     opts: WaitOptions,
@@ -128,6 +140,7 @@ fn nextWakeMsLocked(
     deadline_ms: i64,
 ) i64 {
     var wake_at = deadline_ms;
+    if (opts.peer_fd != null or opts.stop_flag != null) wake_at = @min(wake_at, now_ms + 100);
     if (opts.idle_ms) |idle_u64| {
         const idle_i64: i64 = @intCast(@min(idle_u64, @as(u64, std.math.maxInt(i64) / 2)));
         const ref_ms = self.last_output_ms orelse start_ms;
@@ -146,7 +159,13 @@ fn checkConditionsLocked(
     start_ms: i64,
     initial_cmd_seq: u64,
 ) !?WaitResult {
-    if (opts.exit and (self.stream_finalized.load(.seq_cst) or self.state_value.load(.monotonic) == .terminated)) {
+    if (opts.execution) |watch| {
+        if (watch.failed) return error.OutOfMemory;
+        if (watch.code != null) return try buildResultLocked(self, allocator, true, .pattern, null);
+    }
+    const done = self.stream_finalized.load(.seq_cst) or
+        (opts.execution == null and self.state_value.load(.monotonic) == .terminated);
+    if (opts.exit and done) {
         return try buildResultLocked(self, allocator, true, .exit, null);
     }
     if (opts.pattern) |pat| {
@@ -160,10 +179,7 @@ fn checkConditionsLocked(
             return try buildResultLocked(self, allocator, true, .prompt, null);
         }
     }
-    if (opts.command_done and
-        self.vt.osc.command_seq > initial_cmd_seq and
-        self.vt.osc.prompt_state != .running)
-    {
+    if (opts.command_done and self.vt.osc.completion_seq != initial_cmd_seq) {
         return try buildResultLocked(self, allocator, true, .prompt, null);
     }
     if (opts.agent_status) |want| {
@@ -235,115 +251,6 @@ fn matchPaneTextLocked(
         }
     }
     return null;
-}
-
-/// Run `command` inside a live shell pane using split-printf sentinel framing so
-/// PTY input echo never triggers false matches, then collect exit code and output.
-pub fn execInPane(
-    self: *NativeSession,
-    allocator: Allocator,
-    command: []const u8,
-    timeout_ms: u64,
-    capture_output: bool,
-    stop_flag: ?*const std.atomic.Value(bool),
-) !ExecResult {
-    const trimmed = std.mem.trimEnd(u8, command, "\r\n");
-    assert(trimmed.len > 0);
-    if (!self.isRunning()) return error.SessionTerminated;
-
-    const started_ms = session.monotonicMs(self);
-    const nonce = exec_nonce_counter.fetchAdd(1, .monotonic) ^
-        @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(self.io).nanoseconds))));
-    var start_tok: [32]u8 = undefined;
-    var end_tok: [32]u8 = undefined;
-    const s_part = try std.fmt.bufPrint(&start_tok, "S_{x:0>16}", .{nonce});
-    const e_part = try std.fmt.bufPrint(&end_tok, "E_{x:0>16}", .{nonce});
-
-    var start_marker_buf: [48]u8 = undefined;
-    var end_prefix_buf: [48]u8 = undefined;
-    const start_marker = try std.fmt.bufPrint(&start_marker_buf, "__ZMUX_{s}__", .{s_part});
-    const end_prefix = try std.fmt.bufPrint(&end_prefix_buf, "__ZMUX_{s}:", .{e_part});
-    assert(start_marker.len > 0 and end_prefix.len > 0);
-
-    const start_offset = self.scrollbackEndOffset();
-    const wrapped = try std.fmt.allocPrint(
-        allocator,
-        "printf '__ZMUX_%s__\\n' '{s}'; {s}; __zmux_ec=$?; printf '\\n__ZMUX_%s:%d__\\n' '{s}' \"$__zmux_ec\"",
-        .{ s_part, trimmed, e_part },
-    );
-    defer allocator.free(wrapped);
-    try self.send(wrapped, true);
-
-    var end_pat_buf: [64]u8 = undefined;
-    const end_pat = try std.fmt.bufPrint(&end_pat_buf, "{s}[0-9]+__", .{end_prefix});
-    var waited = try waitCondition(self, allocator, .{
-        .pattern = end_pat,
-        .regex = true,
-        .exit = true,
-        .timeout_ms = timeout_ms,
-        .from_offset = start_offset,
-        .stop_flag = stop_flag,
-    });
-    defer waited.deinit(allocator);
-
-    const elapsed: u64 = @intCast(@max(@as(i64, 0), session.monotonicMs(self) - started_ms));
-    return extractExecResult(self, allocator, start_offset, start_marker, end_prefix, &waited, capture_output, elapsed);
-}
-
-fn extractExecResult(
-    self: *NativeSession,
-    allocator: Allocator,
-    start_offset: u64,
-    start_marker: []const u8,
-    end_prefix: []const u8,
-    waited: *const WaitResult,
-    capture_output: bool,
-    elapsed_ms: u64,
-) !ExecResult {
-    const delta = try self.scrollbackSliceSince(allocator, start_offset, exec_capture_max_bytes);
-    defer allocator.free(delta.tail.bytes);
-    const raw = delta.tail.bytes;
-
-    var exit_code: ?i32 = if (waited.exit_code) |c| @intCast(c) else null;
-    const end_idx = std.mem.indexOf(u8, raw, end_prefix);
-    if (end_idx) |idx| {
-        const after = raw[idx + end_prefix.len ..];
-        if (std.mem.indexOf(u8, after, "__")) |close| {
-            exit_code = std.fmt.parseInt(i32, after[0..close], 10) catch exit_code;
-        }
-    }
-
-    const out_bytes = if (!capture_output)
-        try allocator.alloc(u8, 0)
-    else
-        try sliceCommandBody(allocator, raw, start_marker, end_idx);
-    return .{
-        .exit_code = exit_code,
-        .signal = waited.signal,
-        .output = out_bytes,
-        .timed_out = waited.reason == .timeout and end_idx == null,
-        .duration_ms = elapsed_ms,
-    };
-}
-
-fn sliceCommandBody(
-    allocator: Allocator,
-    raw: []const u8,
-    start_marker: []const u8,
-    end_idx: ?usize,
-) ![]u8 {
-    var body_start: usize = 0;
-    if (std.mem.indexOf(u8, raw, start_marker)) |idx| {
-        body_start = idx + start_marker.len;
-        if (body_start < raw.len and raw[body_start] == '\r') body_start += 1;
-        if (body_start < raw.len and raw[body_start] == '\n') body_start += 1;
-    }
-    var body_end = end_idx orelse raw.len;
-    if (body_end < body_start) body_end = body_start;
-    if (body_end > body_start and raw[body_end - 1] == '\n') body_end -= 1;
-    if (body_end > body_start and raw[body_end - 1] == '\r') body_end -= 1;
-    assert(body_start <= body_end and body_end <= raw.len);
-    return allocator.dupe(u8, raw[body_start..body_end]);
 }
 
 /// Match `pattern` against `haystack` either as a literal substring or as a
@@ -553,55 +460,32 @@ test "waitCondition resolves pattern, regex, OSC prompt/status, idle, exit, and 
     try std.testing.expect(!to.matched and to.reason == .timeout);
 }
 
-test "execInPane collects command exit code and stdout without input-echo false matches" {
-    const harness = @import("harness.zig");
-    if (!harness.supported_os) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    const native = try NativeSession.create(allocator, std.testing.io, .{
-        .id = "exec-live-test",
-        .shell = "/bin/sh",
-        .env = &.{ "HOME=/nonexistent", "PS1=$ " },
-    });
-    defer native.destroy();
-
-    var r0 = try native.execInPane(allocator, "printf 'HELLO_EXEC'", 5_000, true, null);
-    defer r0.deinit(allocator);
-    try std.testing.expect(!r0.timed_out);
-    try std.testing.expectEqual(@as(?i32, 0), r0.exit_code);
-    try std.testing.expectEqualStrings("HELLO_EXEC", r0.output);
-
-    var r7 = try native.execInPane(allocator, "(exit 7)", 5_000, false, null);
-    defer r7.deinit(allocator);
-    try std.testing.expect(!r7.timed_out);
-    try std.testing.expectEqual(@as(?i32, 7), r7.exit_code);
-    try std.testing.expectEqual(@as(usize, 0), r7.output.len);
+test "disconnect probe leaves pipelined input alone and sees peer close" {
+    const pair = try sys.socketPair();
+    defer sys.close(pair[0]);
+    try sys.sendAll(pair[1], "next\n");
+    try std.testing.expect(!disconnected(pair[0]));
+    sys.close(pair[1]);
+    try std.testing.expect(disconnected(pair[0]));
 }
 
-test "execInPane returns promptly after large output and still reports real timeouts" {
+test "command done observes D while running even if C starts another command in the same read" {
     const harness = @import("harness.zig");
     if (!harness.supported_os) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    const native = try NativeSession.create(allocator, std.testing.io, .{
-        .id = "exec-large-test",
-        .shell = "/bin/sh",
-        .env = &.{ "HOME=/nonexistent", "PS1=$ ", "PATH=/usr/bin:/bin" },
-    });
-    defer native.destroy();
-
-    const timeout_ms: u64 = 20_000;
-    const fill = "head -c 300000 /dev/zero | tr '\\0' _";
-    var done = try native.execInPane(allocator, fill ++ "; (exit 7)", timeout_ms, true, null);
-    defer done.deinit(allocator);
-    try std.testing.expect(!done.timed_out);
-    try std.testing.expect(done.duration_ms < timeout_ms);
-    try std.testing.expectEqual(@as(?i32, 7), done.exit_code);
-    try std.testing.expectEqual(@as(usize, 300_000), done.output.len);
-
-    var late = try native.execInPane(allocator, fill ++ "; sleep 30", 1_000, false, null);
-    defer late.deinit(allocator);
-    try std.testing.expect(late.timed_out);
-    try std.testing.expect(late.duration_ms >= 1_000);
-    try std.testing.expectEqual(@as(?i32, null), late.exit_code);
+    const a = std.testing.allocator;
+    const n = try harness.testCreate(null, "exec cat", .{});
+    defer n.destroy();
+    n.mutex.lockUncancelable(n.io);
+    defer n.mutex.unlock(n.io);
+    const idle = n.vt.osc.completion_seq;
+    const opts: WaitOptions = .{ .command_done = true };
+    n.vt.feed("\x1b]133;C\x07");
+    const running = n.vt.osc.completion_seq;
+    try std.testing.expectEqual(idle, running);
+    try std.testing.expect((try checkConditionsLocked(n, a, opts, 0, idle)) == null);
+    n.vt.feed("\x1b]133;D;0\x07\x1b]133;C\x07");
+    var done = (try checkConditionsLocked(n, a, opts, 0, running)) orelse return error.MissedCompletion;
+    defer done.deinit(a);
+    try std.testing.expect(done.matched);
+    try std.testing.expect((try checkConditionsLocked(n, a, opts, 0, n.vt.osc.completion_seq)) == null);
 }

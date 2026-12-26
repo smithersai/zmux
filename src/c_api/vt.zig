@@ -99,7 +99,7 @@ pub const VtHandle = struct {
 
 /// Allocate a new virtual terminal of `rows x cols` (`NULL` on invalid dimensions or OOM).
 pub export fn zmux_vt_new(rows: u16, cols: u16, max_scrollback: usize) callconv(.c) ?*VtHandle {
-    if (rows == 0 or cols == 0) return null;
+    if (!vt.grid.validSize(rows, cols)) return null;
     return VtHandle.create(c_alloc, rows, cols, max_scrollback) catch null;
 }
 
@@ -121,7 +121,7 @@ pub export fn zmux_vt_feed(handle: ?*VtHandle, data: ?[*]const u8, len: usize) c
 /// Resize `handle` to `rows x cols`.
 pub export fn zmux_vt_resize(handle: ?*VtHandle, rows: u16, cols: u16) callconv(.c) VtStatus {
     const h = handle orelse return .err_invalid_arg;
-    if (rows == 0 or cols == 0) return .err_invalid_arg;
+    if (!vt.grid.validSize(rows, cols)) return .err_invalid_arg;
     h.resize(rows, cols) catch return .err_oom;
     return .ok;
 }
@@ -229,4 +229,23 @@ test "zmux_vt_* C exports reject null handles and zero dimensions safely" {
     try std.testing.expectEqual(VtStatus.ok, zmux_vt_plain_text(h, 0, &out, &out_len));
     defer scrollback_impl.freeCString(out);
     try std.testing.expect(out != null and out_len >= 3);
+}
+
+test "C VT limits reject unsupported axes without changing the handle" {
+    const h = zmux_vt_new(24, 80, 0) orelse return error.OutOfMemory;
+    defer zmux_vt_free(h);
+    for ([_]u16{ 511, 512, 513, 65535 }) |dim| {
+        for ([_]bool{ true, false }) |vertical| {
+            const rows = if (vertical) dim else 2;
+            const cols = if (vertical) 2 else dim;
+            const created = zmux_vt_new(rows, cols, 0);
+            defer zmux_vt_free(created);
+            try std.testing.expectEqual(dim <= 512, created != null);
+            const old = .{ h.term.rows(), h.term.cols() };
+            const status = zmux_vt_resize(h, rows, cols);
+            try std.testing.expectEqual(if (dim <= 512) VtStatus.ok else VtStatus.err_invalid_arg, status);
+            try std.testing.expectEqual(if (dim <= 512) rows else old[0], h.term.rows());
+            try std.testing.expectEqual(if (dim <= 512) cols else old[1], h.term.cols());
+        }
+    }
 }

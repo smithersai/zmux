@@ -99,6 +99,7 @@ pub const ReconnectState = struct {
             .target = self.activeTarget(),
             .socket_path = local_socket,
             .spawn_daemon = false,
+            .remote = true,
             .auto_create = self.pane_id == null and !parsed.read_only,
             .detach_key = parsed.detach_key,
             .read_only = parsed.read_only,
@@ -168,7 +169,7 @@ pub fn resolveRemoteSocket(
             return joined;
         }
     }
-    return allocator.dupe(u8, "/tmp/zmux-remote.sock");
+    return error.EmptyValue;
 }
 
 /// Build a shell-safe POSIX command to ensure `zmuxd` is listening on `remote_socket`.
@@ -252,6 +253,39 @@ fn appendDup(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), text: []c
     try list.append(allocator, dup);
 }
 
+// Match socket_path.resolveRaw in the remote login environment. Only the
+// resolved path crosses the tunnel setup boundary.
+const socket_probe =
+    \\if [ -n "$ZMUX_SOCKET" ]; then p=$ZMUX_SOCKET
+    \\elif [ -n "$SMITHERS_SESSION_SOCKET" ]; then p=$SMITHERS_SESSION_SOCKET
+    \\elif [ -n "$XDG_RUNTIME_DIR" ]; then p="$XDG_RUNTIME_DIR/smithers-sessions.sock"
+    \\elif [ -n "$HOME" ]; then p="$HOME/.smithers/sessions.sock"
+    \\else p="/tmp/zmux-$(id -u)/sessions.sock"
+    \\fi
+    \\case "$p" in /*) printf '%s\n' "$p" ;; *) printf '%s/%s\n' "$PWD" "$p" ;; esac
+;
+
+fn remoteSocket(a: std.mem.Allocator, io: std.Io, host: []const u8, parsed: args_mod.ParsedArgs) ![]u8 {
+    if (parsed.remote_socket) |path| return resolveRemoteSocket(a, path, null);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.appendSlice(a, &.{ "ssh", "-T", "-o", "ConnectTimeout=8" });
+    for (parsed.sshOptions()) |opt| {
+        try validateSshOpt(opt);
+        try argv.appendSlice(a, &.{ "-o", opt });
+    }
+    try argv.appendSlice(a, &.{ "--", host, socket_probe });
+    const result = try std.process.run(a, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(4096),
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return error.RemoteSocketUnavailable;
+    return resolveRemoteSocket(a, std.mem.trimEnd(u8, result.stdout, "\r\n"), null);
+}
+
 /// Run `zmux ssh <host> [session]` with private `0700` socket forwarding and auto-reconnect.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs) !void {
     const host = parsed.target orelse return help.fail(io, "ssh requires a host", .{});
@@ -259,7 +293,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
     validateHost(host) catch |err| return help.fail(io, "invalid ssh host: {s}", .{@errorName(err)});
     validateSession(session) catch |err| return help.fail(io, "invalid session name: {s}", .{@errorName(err)});
 
-    const remote_socket = resolveRemoteSocket(allocator, parsed.remote_socket, null) catch |err| {
+    const remote_socket = remoteSocket(allocator, io, host, parsed) catch |err| {
         return help.fail(io, "invalid remote socket: {s}", .{@errorName(err)});
     };
     defer allocator.free(remote_socket);
@@ -285,15 +319,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
             error.FileNotFound => {},
             else => return err,
         };
-        const tunnel_pid = try spawnSshTunnel(allocator, io, .{
+        var tunnel_pid: ?posix.pid_t = try spawnSshTunnel(allocator, io, .{
             .host = host,
             .local_socket = local_sock,
             .remote_socket = remote_socket,
             .extra_opts = parsed.sshOptions(),
         });
-        defer stopChild(tunnel_pid);
+        defer stopChild(&tunnel_pid);
 
-        const ready = waitForTunnelSocket(io, local_sock, tunnel_pid, 8_000) catch false;
+        const ready = waitForTunnelSocket(io, local_sock, &tunnel_pid, 8_000) catch false;
         const outcome: connect_events.RunOutcome = if (ready) blk: {
             var res = attach.attachSession(allocator, io, state.buildAttachOptions(local_sock, parsed)) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -304,6 +338,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
             break :blk res.outcome;
         } else .connection_lost;
 
+        stopChild(&tunnel_pid);
         if (!state.shouldRetry(outcome)) {
             if (outcome == .detached) try help.stderrWrite(io, "[detached]\n");
             if (outcome == .connection_lost) return help.diagnostic(io, "ssh connection lost", .{});
@@ -358,11 +393,10 @@ fn spawnSshTunnel(allocator: std.mem.Allocator, io: std.Io, cfg: SshArgsConfig) 
     return pid;
 }
 
-fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, child_pid: posix.pid_t, timeout_ms: i64) !bool {
+fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, child_pid: *?posix.pid_t, timeout_ms: i64) !bool {
     const deadline = sys.monotonicMs() + timeout_ms;
     while (sys.monotonicMs() < deadline) {
-        var status: c_int = 0;
-        if (c.waitpid(child_pid, &status, posix.W.NOHANG) == child_pid) return false;
+        if (reaped(child_pid, posix.W.NOHANG)) return false;
         if (sys.connectUnixDeadline(local_sock, sys.monotonicMs() + 300)) |fd| {
             sys.close(fd);
             return true;
@@ -373,17 +407,67 @@ fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, child_pid: posix.pid_
     return false;
 }
 
-fn stopChild(pid: posix.pid_t) void {
+fn reaped(child: *?posix.pid_t, flags: c_int) bool {
+    const pid = child.* orelse return true;
+    var status: c_int = 0;
+    while (true) {
+        const result = c.waitpid(pid, &status, @intCast(flags));
+        if (result == 0) return false;
+        if (result < 0 and posix.errno(result) == .INTR) continue;
+        // Includes ECHILD. No longer safe to signal this numeric PID.
+        child.* = null;
+        return true;
+    }
+}
+
+fn stopChild(child: *?posix.pid_t) void {
+    if (reaped(child, posix.W.NOHANG)) return;
+    const pid = child.*.?;
     assert(pid > 0);
     _ = sys.kill(pid, .TERM);
-    var status: c_int = 0;
-    var waited: usize = 0;
-    while (waited < 20) : (waited += 1) {
-        if (c.waitpid(pid, &status, posix.W.NOHANG) == pid) return;
+    for (0..20) |_| {
+        if (reaped(child, posix.W.NOHANG)) return;
         sys.sleepMs(25);
     }
     _ = sys.kill(pid, .KILL);
-    _ = c.waitpid(pid, &status, 0);
+    _ = reaped(child, 0);
+}
+
+test "tunnel wait consumes an early exit and cleanup forgets the pid" {
+    const pid = try sys.fork();
+    if (pid == 0) c._exit(0);
+    var child: ?posix.pid_t = pid;
+    defer stopChild(&child);
+    try std.testing.expect(!try waitForTunnelSocket(std.testing.io, "/dev/null/no-tunnel", &child, 2000));
+    try std.testing.expect(child == null);
+    stopChild(&child);
+    try std.testing.expect(reaped(&child, posix.W.NOHANG));
+}
+
+test "SSH remote runtime path and session creation stay independent of local cwd" {
+    const parsed = try args_mod.parse(&.{ "zmux", "ssh", "devbox", "work" }, null);
+    const state: ReconnectState = .{ .target = "work" };
+    const opts = state.buildAttachOptions("/tmp/tunnel.sock", parsed);
+    try std.testing.expect(opts.remote and opts.auto_create);
+    const a = std.testing.allocator;
+    // Simulate the remote login shell without opening an SSH connection.
+    const remote = try std.process.run(a, std.testing.io, .{
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(4096),
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "unset ZMUX_SOCKET SMITHERS_SESSION_SOCKET; HOME=/remote; XDG_RUNTIME_DIR=/run/user/9; " ++ socket_probe,
+        },
+    });
+    defer a.free(remote.stdout);
+    defer a.free(remote.stderr);
+    try std.testing.expect(remote.term == .exited and remote.term.exited == 0);
+    const path = try resolveRemoteSocket(a, std.mem.trimEnd(u8, remote.stdout, "\r\n"), null);
+    defer a.free(path);
+    const argv = try buildSshArgs(a, .{ .host = "devbox", .local_socket = "/tmp/t", .remote_socket = path });
+    defer freeSshArgs(a, argv);
+    try std.testing.expectEqualStrings("/tmp/t:/run/user/9/smithers-sessions.sock", argv[10]);
 }
 
 test "validateHost rejects option injection, whitespace, control bytes, and empty input" {

@@ -68,6 +68,26 @@ pub fn run(
 
 /// Inspect local zmux environment and optional live daemon without spawning anything.
 pub fn inspect(allocator: std.mem.Allocator, io: std.Io, explicit_socket: ?[]const u8) !DoctorReport {
+    return inspectWith(allocator, io, explicit_socket, inspectDaemonBinary, inspectLiveDaemon);
+}
+
+fn inspectWith(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    explicit_socket: ?[]const u8,
+    comptime binary: anytype,
+    comptime live: anytype,
+) !DoctorReport {
+    var report = try initialReport(allocator, explicit_socket);
+    errdefer report.deinit(allocator);
+    inspectParentDir(&report);
+    try binary(allocator, io, &report);
+    if (report.socket_path_ok) try live(allocator, io, &report);
+    assert(report.socket_len == report.socket_path.len);
+    return report;
+}
+
+fn initialReport(allocator: std.mem.Allocator, explicit_socket: ?[]const u8) !DoctorReport {
     const path = try socket_path_mod.resolveUnvalidated(allocator, explicit_socket, socket_path_mod.processEnv);
     errdefer allocator.free(path);
     const parent_slice = std.fs.path.dirname(path) orelse "/";
@@ -75,19 +95,12 @@ pub fn inspect(allocator: std.mem.Allocator, io: std.Io, explicit_socket: ?[]con
     errdefer allocator.free(parent_dir);
 
     const path_ok = if (socket_path_mod.validate(path)) |_| true else |_| false;
-    var report: DoctorReport = .{
+    return .{
         .socket_path = path,
         .socket_len = path.len,
         .socket_path_ok = path_ok,
         .parent_dir = parent_dir,
     };
-    errdefer report.deinit(allocator);
-
-    inspectParentDir(&report);
-    try inspectDaemonBinary(allocator, io, &report);
-    if (report.socket_path_ok) try inspectLiveDaemon(allocator, io, &report);
-    assert(report.socket_len == report.socket_path.len);
-    return report;
 }
 
 fn inspectParentDir(report: *DoctorReport) void {
@@ -242,4 +255,22 @@ test "doctor inspect and formatters produce valid JSON and readable checklist" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(protocol.version, parsed.value.object.get("cliVersion").?.string);
     try std.testing.expectEqual(false, parsed.value.object.get("daemonReachable").?.bool);
+}
+
+fn doctorAllocations(a: std.mem.Allocator) !void {
+    const Probe = struct {
+        fn binary(alloc: std.mem.Allocator, _: std.Io, report: *DoctorReport) !void {
+            report.daemon_bin = try alloc.dupe(u8, "/bin/zmuxd");
+        }
+        fn live(alloc: std.mem.Allocator, _: std.Io, report: *DoctorReport) !void {
+            report.daemon_version = try alloc.dupe(u8, "test");
+        }
+    };
+    var report = try inspectWith(a, std.testing.io, "/tmp/zmux-doctor-check.sock", Probe.binary, Probe.live);
+    defer report.deinit(a);
+    try std.testing.expect(report.daemon_bin != null and report.daemon_version != null);
+}
+
+test "doctor has one cleanup owner across discovery and version allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, doctorAllocations, .{});
 }

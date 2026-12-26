@@ -23,10 +23,10 @@ const windowIdParam = params_mod.windowIdParam;
 pub fn closePane(self: *Server, connection: *ClientConnection, req: *const protocol.Request) !void {
     const params = req.params();
     const target = try paneIdParam(params) orelse return error.InvalidParams;
-    _ = try optionalBool(params, "force");
+    const force = try optionalBool(params, "force") orelse false;
     assert(target.len > 0);
 
-    try self.manager.closePane(target);
+    try self.manager.closePaneWithForce(target, force);
     try self.replySnapshot(connection, req);
 }
 
@@ -34,10 +34,10 @@ pub fn closePane(self: *Server, connection: *ClientConnection, req: *const proto
 pub fn closeWindow(self: *Server, connection: *ClientConnection, req: *const protocol.Request) !void {
     const params = req.params();
     const target = try windowIdParam(params) orelse return error.InvalidParams;
-    _ = try optionalBool(params, "force");
+    const force = try optionalBool(params, "force") orelse false;
     assert(target.len > 0);
 
-    try self.manager.closeWindow(target);
+    try self.manager.closeWindowWithForce(target, force);
     try self.replySnapshot(connection, req);
 }
 
@@ -218,13 +218,47 @@ test "RPC: pane.resizeSplit, pane.zoom, pane.metadata, client.setMode, pane.clos
     const cid = try allocator.dupe(u8, (try ts.resultOf(&att)).get("clientId").?.string);
     defer allocator.free(cid);
 
-    try client.sendFmt("{{\"id\":8,\"method\":\"client.setMode\",\"params\":{{\"clientId\":\"{s}\"," ++
+    var other = try ts.TestClient.start(&server);
+    defer other.stop();
+    try other.sendFmt("{{\"id\":8,\"method\":\"client.setMode\",\"params\":{{\"clientId\":\"{s}\"," ++
         "\"readOnly\":true,\"resizePolicy\":\"smallest\"}}}}\n", .{cid});
-    var cm = try client.response(8);
+    var cm = try other.response(8);
     defer cm.deinit();
     const cm_obj = try ts.resultOf(&cm);
     try std.testing.expect(cm_obj.get("readOnly").?.bool);
     try std.testing.expectEqualStrings("smallest", cm_obj.get("resizePolicy").?.string);
+
+    for ([_][]const u8{ "session.send", "session.sendKey", "session.resize", "pane.exec" }) |method| {
+        try client.sendFmt("{{\"id\":80,\"method\":\"{s}\",\"params\":{{\"paneId\":\"{s}\"," ++
+            "\"text\":\"x\",\"key\":\"Enter\",\"command\":\"true\",\"rows\":32,\"cols\":100}}}}\n", .{ method, p1_id });
+        var denied = try client.response(80);
+        defer denied.deinit();
+        try ts.expectRpcError(&denied, -32000, "conflict", "ReadOnlyClient");
+    }
+    try other.sendFmt("{{\"id\":1,\"method\":\"client.setMode\",\"params\":{{\"clientId\":\"{s}\"," ++
+        "\"readOnly\":false}}}}\n", .{cid});
+    var restored = try other.response(1);
+    defer restored.deinit();
+    _ = try ts.resultOf(&restored);
+    try client.sendFmt("{{\"id\":81,\"method\":\"client.attach\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"readOnly\":true}}}}\n", .{p1_id});
+    var ro = try client.response(81);
+    defer ro.deinit();
+    const observer = (try ts.resultOf(&ro)).get("clientId").?.string;
+    try client.sendFmt("{{\"id\":82,\"method\":\"session.resize\",\"params\":{{\"paneId\":\"{s}\"}}}}\n", .{p1_id});
+    var ambiguous = try client.response(82);
+    defer ambiguous.deinit();
+    try ts.expectRpcError(&ambiguous, -32602, "invalid_params", "InvalidParams");
+    try client.sendFmt("{{\"id\":83,\"method\":\"session.send\",\"params\":{{\"clientId\":\"{s}\"," ++
+        "\"paneId\":\"{s}\",\"text\":\"x\"}}}}\n", .{ observer, p1_id });
+    var denied = try client.response(83);
+    defer denied.deinit();
+    try ts.expectRpcError(&denied, -32000, "conflict", "ReadOnlyClient");
+    try client.sendFmt("{{\"id\":84,\"method\":\"session.sendKey\",\"params\":{{\"clientId\":\"{s}\"," ++
+        "\"paneId\":\"{s}\",\"key\":\"Enter\"}}}}\n", .{ cid, p1_id });
+    var sent = try client.response(84);
+    defer sent.deinit();
+    _ = try ts.resultOf(&sent);
 
     // pane.close & window.close + not_found checks.
     try client.sendFmt("{{\"id\":9,\"method\":\"pane.close\",\"params\":{{\"paneId\":\"{s}\"}}}}\n", .{p2_id});

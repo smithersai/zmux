@@ -273,6 +273,8 @@ Attach to a remote host's `zmuxd` socket with automatic tunnel reconnect and gap
 zmux ssh devbox work
 ```
 
+The remote daemon must be running. By default the CLI asks the remote shell for the socket path using `ZMUX_SOCKET`, `SMITHERS_SESSION_SOCKET`, `XDG_RUNTIME_DIR`, `HOME` and finally the remote UID, in that order. Use `--remote-socket /absolute/path` to skip discovery. New sessions inherit the remote daemon's working directory.
+
 ### TypeScript, Python, Web, and C99 SDKs
 
 ```ts
@@ -405,7 +407,7 @@ Link against `zig-out/lib/libzmux.a` and include `zig-out/include/zmux.h` to emb
 
 Mutating calls that create a pane (`session.create`, `window.new`, and `pane.split`) return `{sessionId, windowId, paneId, generation}`. They merge `env` over the daemon environment by default (`clearEnv: true` replaces it, and unset `TERM` defaults to `xterm-256color`).
 
-`client.attach` accepts `createIfMissing`, `readOnly`, `resizePolicy` (`latest`, `smallest`, `ignore`), `replayMode` (`raw`, `vt`/`ansi_restore`, `none`), and `resumeFromOffset` + `resumeGeneration` for gap-free delta reconnects. The response returns `created`, `exited`, `exitCode`, `signal`, `generation`, `replayBase64`, `replayStartOffset`, `replayEndOffset`, `replayMode`, `readOnly`, `resumed`, and `truncated`. Discard live `pane_output` bytes below `replayEndOffset` in that generation.
+`client.attach` accepts `createIfMissing`, `readOnly`, `resizePolicy` (`latest`, `smallest`, `largest`, `fixed`, `none`), `replayMode` (`raw`, `vt`/`ansi_restore`, `none`), and `resumeFromOffset` + `resumeGeneration` for gap-free delta reconnects. The response returns `created`, `exited`, `exitCode`, `signal`, `generation`, `replayBase64`, `replayStartOffset`, `replayEndOffset`, `replayMode`, `readOnly`, `resumed`, and `truncated`. Discard live `pane_output` bytes below `replayEndOffset` in that generation.
 
 `session.screen` returns rendered VT state (`rows`, `cols`, `cursor`, `altScreen`, `title`, `cwd`, `promptState`, `lastCommandExitCode`, `commandSeq`, `agentStatus`, `modes`, `text`, `lines`, optional `cells`, and optional `ansiRestore`). `session.capture` supports `format` (`raw`, `plain`, `ansi`, `cells`) and returns lossy UTF-8 `text` alongside raw `textBase64`.
 

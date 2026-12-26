@@ -106,7 +106,11 @@ pub fn captureSessionFormatted(
     const is_cells = std.mem.eql(u8, format, "cells");
     if (!is_plain and !is_ansi and !is_cells) return error.InvalidParams;
 
-    const payload = if (is_ansi)
+    const snapshot = if (is_cells) try active.captureCells(self.allocator, lines) else null;
+    defer if (snapshot) |snap| self.allocator.free(snap.cells);
+    const payload = if (snapshot) |snap|
+        snap.text
+    else if (is_ansi)
         try active.ansiRestore(self.allocator)
     else
         try active.plainText(self.allocator, .{ .include_scrollback = lines });
@@ -125,9 +129,8 @@ pub fn captureSessionFormatted(
     try protocol.writeJsonStringLossy(&out.writer, text);
     try out.writer.writeAll(",\"textBase64\":");
     try std.json.Stringify.value(text_b64, .{}, &out.writer);
-    if (is_cells) {
-        const cells = try active.cellsJson(self.allocator, lines);
-        defer self.allocator.free(cells);
+    if (snapshot) |snap| {
+        const cells = snap.cells;
         try out.writer.writeAll(",\"cells\":");
         try out.writer.writeAll(cells);
     }
@@ -256,8 +259,9 @@ fn buildAttachReplay(
             };
         },
         .ansi_restore => {
-            const end_off = native.scrollbackEndOffset();
-            const restore = try native.ansiRestore(allocator);
+            const snap = try native.restoreSnapshot(allocator);
+            const end_off = snap.end;
+            const restore = snap.bytes;
             return .{
                 .bytes = restore,
                 .start_offset = end_off,
@@ -399,8 +403,13 @@ test "RPC: session.screen, formatted session.capture, client.attach replay/resum
     try std.testing.expect(am.get("truncated").?.bool);
 
     // Emit another OSC sequence and verify live push notification arrives over JSON-RPC.
-    try client.sendFmt("{{\"id\":11,\"method\":\"session.send\",\"params\":{{\"sessionId\":\"{s}\"," ++
+    var writer = try ts.TestClient.start(&server);
+    defer writer.stop();
+    try writer.sendFmt("{{\"id\":11,\"method\":\"session.send\",\"params\":{{\"sessionId\":\"{s}\"," ++
         "\"text\":\"\\u001b]2;pushed-title\\u0007\",\"enter\":true}}}}\n", .{pane_id});
+    var sent = try writer.response(11);
+    defer sent.deinit();
+    _ = try ts.resultOf(&sent);
     var notif = try client.notification(protocol.pane_title_changed_method);
     defer notif.deinit();
     try std.testing.expectEqualStrings("pushed-title", notif.value.object.get("params").?.object.get("title").?.string);
@@ -463,7 +472,18 @@ test "RPC: cells with scrollback survive trimmed, full, wide, and resized rows" 
             "\"format\":\"cells\",\"lines\":10}}}}\n", .{pane_id});
         var capture = try client.response(5);
         defer capture.deinit();
-        try expectCellRowsMatchLines((try ts.resultOf(&capture)).get("cells").?.array.items, lines);
+        const result = try ts.resultOf(&capture);
+        try expectCellRowsMatchLines(result.get("cells").?.array.items, lines);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        for (lines, 0..) |line, index| {
+            if (index > 0) try text.append(std.testing.allocator, '\n');
+            try text.appendSlice(std.testing.allocator, line.string);
+        }
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, text.items, "\n"), result.get("text").?.string);
+        const encoded = try base64Encode(std.testing.allocator, result.get("text").?.string);
+        defer std.testing.allocator.free(encoded);
+        try std.testing.expectEqualStrings(encoded, result.get("textBase64").?.string);
     }
 }
 

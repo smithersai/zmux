@@ -203,21 +203,21 @@ fn writeLocked(self: *NativeSession, bytes: []const u8, deadline_ms: i64) !void 
 /// send/sendKey/writeInput calls return `InputClosed`. Idempotent and
 /// non-blocking.
 pub fn stopInput(self: *NativeSession) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     if (self.input_stopped.swap(true, .seq_cst)) return;
     // A full pipe (WouldBlock) already holds a wake-up byte.
     _ = sys.write(self.stop_pipe[1], "x") catch |err| log.debug("native_stop_input_write_failed", .{ .err = err });
-    self.mutex.lockUncancelable(self.io);
     self.state_changed.broadcast(self.io);
-    self.mutex.unlock(self.io);
 }
 
 /// Resize the terminal and embedded VT grid; fails once the session has terminated.
 pub fn resize(self: *NativeSession, cols: u16, rows: u16) !void {
-    if (self.state() == .terminated) return error.SessionTerminated;
-    try self.handle.resize(cols, rows);
+    if (!@import("../vt.zig").grid.validSize(rows, cols)) return error.InvalidDimensions;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    try self.vt.resize(rows, cols);
+    if (self.state() == .terminated) return error.SessionTerminated;
+    try self.vt.resizeWithPty(rows, cols, &self.handle);
 }
 
 fn lineBlock(allocator: std.mem.Allocator, total: usize) ![]u8 {
@@ -429,4 +429,21 @@ test "the reader epilogue wakes a blocked writer instead of waiting out its dead
     try std.testing.expect(native.isStreamFinalized());
     try std.testing.expect(finalized_after < default_input_deadline_ms - 400);
     try std.testing.expect(writer.finished_at_ms.load(.seq_cst) - started < default_input_deadline_ms - 400);
+}
+
+test "PTY and VT agree at the maximum width and stay unchanged on rejected resize" {
+    if (!supported_os) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const n = try NativeSession.create(a, std.testing.io, .{ .id = "size", .shell = "/bin/sh" });
+    defer n.destroy();
+    try n.resize(512, 24);
+    try std.testing.expectError(error.InvalidDimensions, n.resize(600, 24));
+    try std.testing.expectEqual(@as(u16, 512), n.vt.cols());
+    var result = try n.execInPane(a, "stty size", 5000, true, null);
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("24 512", std.mem.trimEnd(u8, result.output, "\r\n"));
+    try std.testing.expectError(error.InvalidDimensions, NativeSession.create(a, std.testing.io, .{
+        .id = "oversized",
+        .cols = 600,
+    }));
 }

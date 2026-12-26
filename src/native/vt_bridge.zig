@@ -47,6 +47,7 @@ const QueuedStatus = struct {
 /// `NativeSession.mutex` is held, then emitted after the mutex is released.
 pub const OscCollector = struct {
     term: *const vt_mod.Terminal,
+    bell: bool = false,
     has_title: bool = false,
     title_buf: [vt_mod.osc.max_title_bytes]u8 = undefined,
     title_len: usize = 0,
@@ -103,7 +104,8 @@ pub const OscCollector = struct {
                 @memcpy(self.statuses[idx].msg_buf[0..n], notif[0..n]);
                 self.statuses[idx].msg_len = n;
             },
-            .clipboard_changed, .bell => {},
+            .clipboard_changed => {},
+            .bell => self.bell = true,
         }
     }
 
@@ -202,6 +204,13 @@ pub fn ansiRestore(self: *NativeSession, allocator: Allocator) ![]u8 {
     defer self.mutex.unlock(self.io);
     assert(self.vt.rows() >= 1 and self.vt.cols() >= 1);
     return vt_mod.renderAnsiRestore(&self.vt, allocator);
+}
+
+/// Snapshot restore bytes and the first live byte offset in one reader epoch.
+pub fn restoreSnapshot(self: *NativeSession, allocator: Allocator) !struct { bytes: []u8, end: u64 } {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return .{ .bytes = try vt_mod.renderAnsiRestore(&self.vt, allocator), .end = self.scrollback.endOffset() };
 }
 
 /// Copy retained scrollback bytes from `from_offset` up to `endOffset`, bounded by
@@ -310,6 +319,12 @@ test "OscCollector captures title, cwd, prompt, and agent status safely" {
     defer term.deinit();
     var collector: OscCollector = .{ .term = &term };
     term.callback = collector.callback();
+    term.feed("\x1b]2;partial");
+    term.feed("\x07");
+    try std.testing.expect(!collector.bell);
+    term.feed("\x07");
+    try std.testing.expect(collector.bell);
+    collector.bell = false;
     term.feed("\x1b]2;editor\x07\x1b]7;file://host/work/dir\x07\x1b]133;C\x07\x1b]133;D;0\x07\x1b]7501;working;building\x07");
     term.callback = null;
 

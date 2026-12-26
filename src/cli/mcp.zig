@@ -56,7 +56,8 @@ pub fn parseToolCall(params: std.json.Value) ParseToolCallError!ToolCall {
     if (name.len == 0) return error.InvalidParams;
     const kind = mcp_tools.findTool(name) orelse return error.UnknownTool;
     const arguments = connect_wire.jsonField(params, "arguments");
-    if (arguments != .null and arguments != .object) return error.InvalidParams;
+    if (params.object.get("arguments") != null and arguments != .object) return error.InvalidParams;
+    mcp_tools.validateArguments(kind, arguments) catch return error.InvalidParams;
     assert(name.len > 0);
     return .{ .kind = kind, .name = name, .arguments = arguments };
 }
@@ -375,4 +376,29 @@ test "MCP runStdioLoop processes pipelined stdin frames and exits on EOF" {
     var buf: [256]u8 = undefined;
     const n = try posix.read(out_pipe[0], &buf);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n", buf[0..n]);
+}
+
+test "MCP malformed tools/call arguments fail before connecting" {
+    const a = std.testing.allocator;
+    const pair = try sys.socketPair();
+    defer sys.close(pair[1]);
+    var client = rpc.RpcClient.initFromFd(a, test_io, pair[0]);
+    defer client.deinit();
+    const initial = client.next_id;
+    for ([_][]const u8{
+        "{\"name\":\"zmux_create_session\",\"arguments\":{\"name\":7}}",
+        "{\"name\":\"zmux_create_session\",\"arguments\":{\"cwd\":null}}",
+        "{\"name\":\"zmux_create_session\",\"arguments\":{\"extra\":true}}",
+        "{\"name\":\"zmux_list_sessions\",\"arguments\":null}",
+        "{\"name\":\"zmux_send_input\",\"arguments\":{\"target\":\"x\"}}",
+        "{\"name\":\"zmux_terminate\",\"arguments\":{\"paneId\":\"p\"}}",
+    }) |json| {
+        var params = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer params.deinit();
+        try std.testing.expectError(error.InvalidParams, parseToolCall(params.value));
+        const reply = try dispatchToolCallOnClient(a, &client, "42", params.value);
+        defer a.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "-32602") != null);
+        try std.testing.expectEqual(initial, client.next_id);
+    }
 }

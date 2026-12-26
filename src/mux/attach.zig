@@ -153,11 +153,17 @@ pub fn takeDetachedClients(self: *Manager, allocator: Allocator) ![]DetachedClie
 /// Moves the client to `pane_id` and resizes that pane to the client's
 /// size (last writer wins). All allocation happens before any change.
 pub fn switchClient(self: *Manager, client_id: []const u8, pane_id: []const u8) !void {
+    const native = try switchClientRetained(self, client_id, pane_id);
+    native.release();
+}
+
+/// Return the exact retained destination chosen while resolving the target.
+pub fn switchClientRetained(self: *Manager, client_id: []const u8, pane_id: []const u8) !*NativeSession {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
     const client = lookup.findClientLocked(self, client_id) orelse return error.ClientNotFound;
-    const found = lookup.findPaneWithParentsLocked(self, pane_id) orelse return error.PaneNotFound;
+    const found = lookup.resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound;
     const session_id = try self.allocator.dupe(u8, found.session.id);
     errdefer self.allocator.free(session_id);
     const window_id = try self.allocator.dupe(u8, found.window.id);
@@ -182,22 +188,68 @@ pub fn switchClient(self: *Manager, client_id: []const u8, pane_id: []const u8) 
     client.window_id = window_id;
     self.allocator.free(client.pane_id);
     client.pane_id = owned_pane_id;
+    found.pane.native.retain();
+    return found.pane.native;
 }
 
 /// Resize a pane: the native PTY (when running), the spawn spec used by
-/// respawn, and every client attached to the pane. Last writer wins;
-/// detaching does not restore an earlier size.
+/// respawn, and the sole default writer when unambiguous. Callers with
+/// a logical client ID use admitMutation to apply its resize policy.
 pub fn resizePane(self: *Manager, pane_id: []const u8, rows: u16, cols: u16) !void {
-    if (rows == 0 or cols == 0) return error.InvalidDimensions;
+    if (!@import("../vt.zig").grid.validSize(rows, cols)) return error.InvalidDimensions;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const pane = lookup.findPaneLocked(self, pane_id) orelse return error.PaneNotFound;
+    const pane = (lookup.resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound).pane;
     try applyPaneSize(pane, rows, cols);
+    var sole: ?*Client = null;
     for (self.clients.items) |client| {
         if (!std.mem.eql(u8, client.pane_id, pane.id)) continue;
+        if (sole != null) return;
+        sole = client;
+    }
+    if (sole) |client| {
+        if (client.read_only or client.resize_policy != .latest) return;
         client.rows = rows;
         client.cols = cols;
     }
+}
+
+/// Check the logical writer against the current generation and mode. RPC
+/// resize updates just that writer's measurement. An unattached RPC may set
+/// the pane size directly without inventing measurements for its observers.
+pub fn admitMutation(
+    self: *Manager,
+    native: *NativeSession,
+    client_id: ?[]const u8,
+    size: ?layout_ops.EffectiveSize,
+) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (size) |sz| {
+        if (!@import("../vt.zig").grid.validSize(sz.rows, sz.cols)) return error.InvalidDimensions;
+    }
+    const pane = lookup.findPaneLocked(self, native.id) orelse return error.PaneNotFound;
+    if (pane.native != native) return error.PaneNotFound;
+    const id = client_id orelse {
+        if (size) |sz| try applyPaneSize(pane, sz.rows, sz.cols);
+        return;
+    };
+    const client = lookup.findClientLocked(self, id) orelse return error.ClientNotFound;
+    if (!std.mem.eql(u8, client.pane_id, native.id)) return error.ClientNotFound;
+    if (client.read_only) return error.ReadOnlyClient;
+    const sz = size orelse return;
+    const effective = layout_ops.resolveClientGeometryLocked(
+        self,
+        pane,
+        client,
+        sz.rows,
+        sz.cols,
+        false,
+        client.resize_policy,
+    );
+    if (effective) |result| try applyPaneSize(pane, result.rows, result.cols);
+    client.rows = sz.rows;
+    client.cols = sz.cols;
 }
 
 /// All fallible work (limits, reservations, allocation, resize) happens
@@ -210,6 +262,7 @@ pub fn attachClientLocked(
     cols: u16,
     opts: AttachOptions,
 ) !ClientSnapshot {
+    if (!@import("../vt.zig").grid.validSize(rows, cols)) return error.InvalidDimensions;
     if (self.clients.items.len >= self.limits.max_clients) return error.LimitExceeded;
     try self.detached_clients.ensureTotalCapacity(
         self.allocator,
@@ -496,4 +549,28 @@ test "switchClient allocation failures leave the client fully on its old pane" {
 
 test "attachOrCreateClient allocation failures leave no session behind" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, attachOrCreateForFailureTest, .{});
+}
+
+test "session aliases resolve once to the active pane through multi-window mutations" {
+    const a = std.testing.allocator;
+    var manager = Manager.init(a, std.testing.io, null);
+    defer manager.deinit();
+    var first = try manager.createSessionPane(.{ .title = "work", .shell = "/bin/sh", .command = "exec cat" });
+    defer first.deinit();
+    var client = try manager.attachClient(first.pane_id, 24, 80);
+    defer client.deinit(a);
+    var next = try manager.newWindow(first.pane_id, cat_opts);
+    defer next.deinit();
+    try std.testing.expectEqualStrings(first.session_id, next.session_id);
+    var split = try manager.splitPane("work", .horizontal, cat_opts);
+    defer split.deinit();
+    try std.testing.expectEqualStrings(next.window_id, split.window_id);
+    for ([_][]const u8{ "work", first.session_id, split.pane_id }) |target| {
+        try manager.selectPane(target);
+        try manager.renamePane(target, "renamed", true);
+        const resolved = try manager.switchClientRetained(client.id, target);
+        defer resolved.release();
+        try std.testing.expectEqualStrings(split.pane_id, resolved.id);
+    }
+    try manager.checkInvariants(a);
 }

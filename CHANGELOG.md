@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Terminal dimensions now accept 1 to 512 on each axis across the daemon, CLI and C VT interface. Larger dimensions previously produced different PTY and screen sizes. A rejected resize preserves the previous size.
+- Pane and window closes now reject separate foreground jobs unless `force` is true. Input, key, execution and resize requests honor the current mode of the attached client. Supply `clientId` when several attachments on one connection target the same pane. Unattached RPCs retain direct pane control.
+- JSON run and wait report failures through process status. Timed-out C requests require reconnecting. A standalone frame read may still be retried.
+- `record export` returns the retained asciicast within the 16 MiB response limit. Recording status reports `fileState`. File recording stops at the first event that would exceed the limit or on a write error. Relative recording paths resolve from the CLI working directory.
+- SSH discovers the remote daemon socket in the remote environment. Use `--remote-socket` for a separate daemon environment.
+
 ## [0.5.0] - 2026-11-27
 
 Terminal intelligence, zero-poll OS event reactor, agent-native JSON-RPC extensions, unified `zmux` CLI with built-in MCP server and SSH attach, canonical OpenRPC 1.3.2 schema, official TypeScript and Python SDKs, WebSocket/SSE web bridge, `libzmux` C99 ABI, and multi-channel packaging. All v0.4.0 D1-D6 wire contracts remain strictly backwards-compatible.

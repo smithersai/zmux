@@ -62,7 +62,7 @@ pub fn errorCodeFor(err: anyerror) ErrorMapping {
         }, C.session_error, .not_found),
         e(&.{"SessionTerminated"}, C.session_error, .terminated),
         e(&.{
-            "DuplicateSessionName", "NameShadowsId", "PaneRunning", "RecordingActive",
+            "DuplicateSessionName", "NameShadowsId", "PaneRunning", "ReadOnlyClient", "RecordingActive",
         }, C.session_error, .conflict),
         e(&.{"LimitExceeded"}, C.session_error, .limit),
         e(&.{ "OpenPtyFailed", "ForkFailed", "ChildSetupFailed", "SpawnFailed" }, C.session_error, .spawn_failed),

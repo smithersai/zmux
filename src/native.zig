@@ -217,11 +217,22 @@ test "an exited session releases its descriptors and reader but keeps scrollback
 
     var rec: Recorder = .{};
     defer rec.deinit();
-    const native = try testCreate(&rec, "sleep 0.2; echo bye; exit 0", .{});
+    const native = try testCreate(&rec, "read line; echo bye; exit 0", .{});
     defer native.destroy();
     const master_fd = native.handle.master_fd;
     try std.testing.expect(master_fd >= 0);
     try std.testing.expect(std.c.fcntl(master_fd, std.c.F.GETFD) >= 0);
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zmux-retire-{d}.cast", .{native.handle.child_pid});
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, path) catch |err| {
+        log.debug("test_rec_delete_failed", .{ .err = err });
+    };
+    var status = try native.startRecording(.{ .path = path });
+    defer status.deinit(allocator);
+    const file_fd = native.recorder.file_fd;
+    const pipes = native.stop_pipe;
+    try std.testing.expect(file_fd >= 0);
+    try native.send("finish", true);
     try rec.waitForExit(10_000);
 
     const deadline = sys.monotonicMs() + 5_000;
@@ -233,6 +244,13 @@ test "an exited session releases its descriptors and reader but keeps scrollback
     try std.testing.expectEqual(@as(sys.fd_t, -1), native.handle.pid_fd);
     try std.testing.expect(std.c.fcntl(master_fd, std.c.F.GETFD) < 0);
     try std.testing.expectEqual(@as(u64, 0), native.reader_tid.load(.seq_cst));
+    try std.testing.expect(native.reader_thread == null);
+    try std.testing.expectEqual([2]sys.fd_t{ -1, -1 }, native.stop_pipe);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), native.recorder.file_fd);
+    for ([_]sys.fd_t{ pipes[0], pipes[1], file_fd }) |fd| {
+        try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
+    }
+    native.wakeReader();
 
     const captured = try native.capture(allocator, 10);
     defer allocator.free(captured);

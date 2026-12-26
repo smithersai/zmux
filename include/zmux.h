@@ -180,6 +180,10 @@ void zmux_client_close(zmux_client_t *client);
  * caller can inspect error.code and error.message. Always call zmux_string_free()
  * on @p *out_json when it is non-NULL.
  *
+ * A request timeout, transport failure, or malformed response closes the
+ * stream. Subsequent calls and reads return ZMUX_ERR_CLOSED. Release the
+ * handle with zmux_client_close and reconnect.
+ *
  * @param client      Connected client handle (must not be NULL).
  * @param method      Non-empty JSON-RPC method name (for example "daemon.ping").
  * @param params_json Valid JSON object, array, or null string (NULL defaults to "{}").
@@ -236,8 +240,8 @@ zmux_status_t zmux_client_read_frame(
 
 /**
  * Allocate a new virtual terminal of @p rows x @p cols with up to
- * @p max_scrollback archived primary-screen lines. Returns NULL on zero
- * dimensions or out-of-memory.
+ * @p max_scrollback archived primary-screen lines. Returns NULL for either
+ * dimension outside 1..512 or out-of-memory.
  */
 zmux_vt_t *zmux_vt_new(uint16_t rows, uint16_t cols, size_t max_scrollback);
 
@@ -252,7 +256,8 @@ void zmux_vt_free(zmux_vt_t *vt);
 zmux_status_t zmux_vt_feed(zmux_vt_t *vt, const uint8_t *data, size_t len);
 
 /**
- * Resize @p vt to @p rows x @p cols (both must be non-zero).
+ * Resize @p vt to @p rows x @p cols (both must be in 1..512, otherwise
+ * ZMUX_ERR_INVALID_ARG is returned and the original VT is unchanged).
  */
 zmux_status_t zmux_vt_resize(zmux_vt_t *vt, uint16_t rows, uint16_t cols);
 

@@ -46,6 +46,7 @@ pub const Handle = struct {
     fd: sys.fd_t,
     reader: LineReader = .{},
     next_id: u64 = 1,
+    closed: bool = false,
 
     /// Connect to `override_path` (or resolve default socket path), verify same-UID
     /// peer credentials, and return an allocated handle.
@@ -76,6 +77,7 @@ pub const Handle = struct {
     /// Wrap an already-connected descriptor in a client handle (used by `connect` and tests).
     pub fn fromFd(allocator: Allocator, fd: sys.fd_t) Error!*Handle {
         assert(fd >= 0);
+        sys.setNonBlocking(fd) catch return error.Io;
         const handle = allocator.create(Handle) catch return error.OutOfMemory;
         handle.* = .{ .allocator = allocator, .fd = fd };
         return handle;
@@ -112,14 +114,12 @@ pub const Handle = struct {
         timeout_ms: u32,
     ) Error!CallResult {
         assert(self.fd >= 0);
+        if (self.closed) return error.Closed;
         if (method.len == 0) return error.InvalidArg;
 
         const id = self.next_id;
         self.next_id += 1;
         assert(id >= 1);
-
-        const frame = try buildRequestFrame(allocator, id, method, params_json);
-        defer allocator.free(frame);
 
         const deadline_ms: ?i64 = if (timeout_ms == 0) null else sys.monotonicMs() + @as(i64, timeout_ms);
         const io_deadline: ?std.Io.Timestamp = if (timeout_ms == 0)
@@ -129,6 +129,15 @@ pub const Handle = struct {
                 .fromMilliseconds(@as(i64, timeout_ms)),
             );
 
+        const frame = try buildRequestFrame(allocator, id, method, params_json);
+        defer allocator.free(frame);
+
+        // Once transmission begins an error can leave either half a frame
+        // or an outstanding reply. Never reuse an ambiguous stream.
+        errdefer {
+            self.closed = true;
+            _ = std.c.shutdown(self.fd, @intCast(posix.SHUT.RDWR));
+        }
         try sendFrameDeadline(self.fd, frame, deadline_ms);
         return self.awaitResponse(allocator, id, io_deadline);
     }
@@ -155,6 +164,7 @@ pub const Handle = struct {
 
     fn readFrameUntil(self: *Handle, allocator: Allocator, io_deadline: ?std.Io.Timestamp) Error![]u8 {
         assert(self.fd >= 0);
+        if (self.closed) return error.Closed;
         const maybe = if (io_deadline) |dl|
             self.reader.readFrameAllocMaybeDeadline(allocator, self.fd, max_frame_bytes, dl)
         else
@@ -237,9 +247,7 @@ fn sendFrameDeadline(fd: sys.fd_t, frame: []const u8, deadline_ms: ?i64) Error!v
     assert(frame.len > 0);
     var offset: usize = 0;
     while (offset < frame.len) {
-        if (deadline_ms) |dl| {
-            try waitWritableUntil(fd, dl);
-        }
+        try waitWritableUntil(fd, deadline_ms);
         const n = sys.send(fd, frame[offset..]) catch |err| switch (err) {
             error.WouldBlock => continue,
             error.BrokenPipe, error.ConnectionResetByPeer => return error.Closed,
@@ -251,11 +259,11 @@ fn sendFrameDeadline(fd: sys.fd_t, frame: []const u8, deadline_ms: ?i64) Error!v
     assert(offset == frame.len);
 }
 
-fn waitWritableUntil(fd: sys.fd_t, deadline_ms: i64) Error!void {
+fn waitWritableUntil(fd: sys.fd_t, deadline_ms: ?i64) Error!void {
     assert(fd >= 0);
     while (true) {
-        const rem = deadline_ms - sys.monotonicMs();
-        if (rem <= 0) return error.Timeout;
+        const rem = if (deadline_ms) |dl| dl - sys.monotonicMs() else -1;
+        if (deadline_ms != null and rem <= 0) return error.Timeout;
         const step: i32 = @intCast(@min(rem, std.math.maxInt(i32)));
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
         const ready = posix.poll(&fds, step) catch return error.Io;
@@ -354,4 +362,32 @@ test "verifyPeerUid accepts same-uid socketPair" {
     defer sys.close(socks[0]);
     defer sys.close(socks[1]);
     try verifyPeerUid(socks[0]);
+}
+
+test "request timeout retires a stalled write or outstanding response" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |large| {
+        const pair = try sys.socketPair();
+        defer sys.close(pair[1]);
+        const client = try Handle.fromFd(a, pair[0]);
+        defer client.destroy();
+        const size: c_int = 4096;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.setsockopt(
+            pair[0],
+            std.c.SOL.SOCKET,
+            std.c.SO.SNDBUF,
+            &size,
+            @sizeOf(c_int),
+        ));
+        const payload = try a.alloc(u8, if (large) 256 * 1024 else 1);
+        defer a.free(payload);
+        @memset(payload, 'x');
+        const params = try std.fmt.allocPrint(a, "{{\"paneId\":\"p\",\"text\":\"{s}\"}}", .{payload});
+        defer a.free(params);
+        const start = sys.monotonicMs();
+        try std.testing.expectError(error.Timeout, client.callRaw(a, "session.send", params, 200));
+        try std.testing.expect(sys.monotonicMs() - start < 5000);
+        try std.testing.expectError(error.Closed, client.callRaw(a, "next", null, 100));
+        try std.testing.expectError(error.Closed, client.readFrame(a, 100));
+    }
 }

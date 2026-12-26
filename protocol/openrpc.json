@@ -188,6 +188,9 @@
       "x-zmux-since": "0.4.0",
       "params": [
         { "$ref": "#/components/contentDescriptors/SessionId" },
+        { "$ref": "#/components/contentDescriptors/PaneId" },
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
         { "$ref": "#/components/contentDescriptors/IdAlias" }
       ],
       "result": {
@@ -207,6 +210,10 @@
       "tags": [{ "$ref": "#/components/tags/session" }],
       "x-zmux-since": "0.4.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/PaneId" },
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
+        { "$ref": "#/components/contentDescriptors/ClientId" },
         { "$ref": "#/components/contentDescriptors/SessionId" },
         { "$ref": "#/components/contentDescriptors/IdAlias" },
         { "$ref": "#/components/contentDescriptors/Rows" },
@@ -217,6 +224,7 @@
         "schema": { "$ref": "#/components/schemas/OkResult" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/Terminated" },
@@ -231,6 +239,15 @@
       "tags": [{ "$ref": "#/components/tags/session" }],
       "x-zmux-since": "0.4.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/PaneId" },
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
+        {
+          "name": "format",
+          "description": "Raw bytes or a rendered VT snapshot",
+          "required": false,
+          "schema": { "type": "string", "enum": ["raw", "plain", "ansi", "cells"] }
+        },
         { "$ref": "#/components/contentDescriptors/SessionId" },
         { "$ref": "#/components/contentDescriptors/IdAlias" },
         {
@@ -258,6 +275,10 @@
       "tags": [{ "$ref": "#/components/tags/session" }],
       "x-zmux-since": "0.4.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/PaneId" },
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
+        { "$ref": "#/components/contentDescriptors/ClientId" },
         { "$ref": "#/components/contentDescriptors/SessionId" },
         { "$ref": "#/components/contentDescriptors/IdAlias" },
         {
@@ -290,6 +311,7 @@
         "schema": { "$ref": "#/components/schemas/OkResult" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/Terminated" },
@@ -304,6 +326,10 @@
       "tags": [{ "$ref": "#/components/tags/session" }],
       "x-zmux-since": "0.4.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/PaneId" },
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
+        { "$ref": "#/components/contentDescriptors/ClientId" },
         { "$ref": "#/components/contentDescriptors/SessionId" },
         { "$ref": "#/components/contentDescriptors/IdAlias" },
         {
@@ -318,6 +344,7 @@
         "schema": { "$ref": "#/components/schemas/OkResult" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/Terminated" },
@@ -876,6 +903,14 @@
       "tags": [{ "$ref": "#/components/tags/session" }],
       "x-zmux-since": "0.5.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/TargetPaneId" },
+        { "$ref": "#/components/contentDescriptors/Target" },
+        {
+          "name": "lines",
+          "description": "History line count when includeScrollback is true",
+          "required": false,
+          "schema": { "type": "integer", "minimum": 0 }
+        },
         { "$ref": "#/components/contentDescriptors/SessionId" },
         { "$ref": "#/components/contentDescriptors/PaneId" },
         { "$ref": "#/components/contentDescriptors/IdAlias" },
@@ -883,7 +918,7 @@
           "name": "includeScrollback",
           "description": "Number of scrollback lines to include above the visible viewport (default 0)",
           "required": false,
-          "schema": { "type": "integer", "minimum": 0, "default": 0 }
+          "schema": { "type": ["integer", "boolean"], "minimum": 0, "default": 0 }
         },
         {
           "name": "includeCells",
@@ -916,6 +951,18 @@
       "tags": [{ "$ref": "#/components/tags/pane" }],
       "x-zmux-since": "0.5.0",
       "params": [
+        {
+          "name": "commandDone",
+          "description": "Resolve on the next OSC 133 completion",
+          "required": false,
+          "schema": { "type": "boolean", "default": false }
+        },
+        {
+          "name": "foregroundReturn",
+          "description": "Resolve when the shell owns the foreground group",
+          "required": false,
+          "schema": { "type": "boolean", "default": false }
+        },
         { "$ref": "#/components/contentDescriptors/PaneId" },
         { "$ref": "#/components/contentDescriptors/TargetPaneId" },
         { "$ref": "#/components/contentDescriptors/Target" },
@@ -981,6 +1028,7 @@
       "tags": [{ "$ref": "#/components/tags/pane" }],
       "x-zmux-since": "0.5.0",
       "params": [
+        { "$ref": "#/components/contentDescriptors/ClientId" },
         { "$ref": "#/components/contentDescriptors/PaneId" },
         { "$ref": "#/components/contentDescriptors/TargetPaneId" },
         { "$ref": "#/components/contentDescriptors/Target" },
@@ -1010,6 +1058,7 @@
         "schema": { "$ref": "#/components/schemas/PaneExecResult" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/Terminated" },
@@ -1083,6 +1132,7 @@
         "schema": { "$ref": "#/components/schemas/MuxSnapshot" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/InternalError" }
@@ -1111,6 +1161,7 @@
         "schema": { "$ref": "#/components/schemas/MuxSnapshot" }
       },
       "errors": [
+        { "$ref": "#/components/errors/Conflict" },
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/NotFound" },
         { "$ref": "#/components/errors/InternalError" }
@@ -1233,7 +1284,7 @@
     },
     {
       "name": "pane.record",
-      "summary": "Start, stop, or inspect an asciicast v2 recording of a pane stream",
+      "summary": "Start, stop, export, or inspect an asciicast v2 recording of a pane stream",
       "paramStructure": "by-name",
       "tags": [{ "$ref": "#/components/tags/pane" }],
       "x-zmux-since": "0.6.0",
@@ -1247,7 +1298,7 @@
           "name": "action",
           "description": "Recording control action",
           "required": true,
-          "schema": { "type": "string", "enum": ["start", "stop", "status"] }
+          "schema": { "type": "string", "enum": ["start", "stop", "status", "export"] }
         },
         {
           "name": "path",
@@ -1270,7 +1321,12 @@
       ],
       "result": {
         "name": "recordStatus",
-        "schema": { "$ref": "#/components/schemas/PaneRecordResult" }
+        "schema": {
+          "oneOf": [
+            { "$ref": "#/components/schemas/PaneRecordResult" },
+            { "$ref": "#/components/schemas/PaneRecordExport" }
+          ]
+        }
       },
       "errors": [
         { "$ref": "#/components/errors/InvalidParams" },
@@ -1570,13 +1626,13 @@
       },
       "Rows": {
         "name": "rows",
-        "description": "Terminal height in rows (1..65535, default 24)",
+        "description": "Terminal height in rows (1..512, default 24)",
         "required": false,
         "schema": { "$ref": "#/components/schemas/Dimension" }
       },
       "Cols": {
         "name": "cols",
-        "description": "Terminal width in columns (1..65535, default 80)",
+        "description": "Terminal width in columns (1..512, default 80)",
         "required": false,
         "schema": { "$ref": "#/components/schemas/Dimension" }
       },
@@ -1667,7 +1723,7 @@
       "Dimension": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 65535
+        "maximum": 512
       },
       "ScrollbackBytes": {
         "type": "integer",
@@ -1689,12 +1745,12 @@
       },
       "ResizePolicy": {
         "type": "string",
-        "enum": ["latest", "smallest", "largest", "none"],
+        "enum": ["latest", "smallest", "largest", "fixed", "none"],
         "x-zmux-since": "0.5.0"
       },
       "ReplayMode": {
         "type": "string",
-        "enum": ["raw", "ansi_restore", "none"],
+        "enum": ["raw", "ansi_restore", "vt", "none"],
         "x-zmux-since": "0.5.0"
       },
       "PromptState": {
@@ -1904,7 +1960,11 @@
         "properties": {
           "sessionId": { "type": "string" },
           "text": { "type": "string" },
-          "textBase64": { "type": "string", "contentEncoding": "base64" }
+          "textBase64": { "type": "string", "contentEncoding": "base64" },
+          "cells": {
+            "type": "array",
+            "items": { "type": "array", "items": { "$ref": "#/components/schemas/TerminalCell" } }
+          }
         }
       },
       "AlertState": {
@@ -2118,6 +2178,7 @@
           "replayEndOffset": { "type": "integer", "minimum": 0 },
           "replayMode": { "$ref": "#/components/schemas/ReplayMode", "x-zmux-since": "0.5.0" },
           "readOnly": { "type": "boolean", "x-zmux-since": "0.5.0" },
+          "truncated": { "type": "boolean" },
           "resumed": { "type": "boolean", "x-zmux-since": "0.5.0" }
         }
       },
@@ -2259,6 +2320,9 @@
           "lines"
         ],
         "properties": {
+          "paneId": { "type": "string" },
+          "generation": { "type": "integer", "minimum": 0 },
+          "semanticStatus": { "type": "string", "enum": ["running", "idle", "waiting_for_input", "exited"] },
           "rows": { "$ref": "#/components/schemas/Dimension" },
           "cols": { "$ref": "#/components/schemas/Dimension" },
           "cursor": { "$ref": "#/components/schemas/TerminalCursor" },
@@ -2341,6 +2405,16 @@
           "metadata": { "$ref": "#/components/schemas/StringMap" }
         }
       },
+      "PaneRecordExport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["paneId", "format", "asciicast"],
+        "properties": {
+          "paneId": { "type": "string" },
+          "format": { "type": "string", "enum": ["asciicast-v2"] },
+          "asciicast": { "type": "string", "description": "Retained NDJSON frames within the response limit" }
+        }
+      },
       "PaneRecordResult": {
         "type": "object",
         "x-zmux-since": "0.6.0",
@@ -2349,6 +2423,7 @@
         "properties": {
           "paneId": { "type": "string" },
           "recording": { "type": "boolean" },
+          "fileState": { "type": "string", "enum": ["memory", "writing", "stopped", "full", "failed"] },
           "path": { "type": ["string", "null"] },
           "format": { "type": "string", "enum": ["asciicast-v2"] },
           "bytesWritten": { "type": "integer", "minimum": 0 },

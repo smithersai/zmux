@@ -269,34 +269,35 @@ pub fn executeCommandLine(self: *Manager, line: []const u8, target_pane_id: []co
         return;
     }
 
-    var session_id: []u8 = undefined;
+    var parent_id: []u8 = undefined;
     var cwd: ?[]u8 = null;
     var rows: u16 = undefined;
     var cols: u16 = undefined;
     {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const found = lookup.findPaneWithParentsLocked(self, target_pane_id) orelse return error.PaneNotFound;
-        session_id = try self.allocator.dupe(u8, found.session.id);
-        errdefer self.allocator.free(session_id);
+        const found = lookup.resolveTargetPaneLocked(self, target_pane_id) orelse return error.PaneNotFound;
+        const parent = if (parsed == .split_window) found.pane.id else found.session.id;
+        parent_id = try self.allocator.dupe(u8, parent);
+        errdefer self.allocator.free(parent_id);
         cwd = try dupeOpt(self.allocator, found.pane.spawn.cwd);
         rows = found.pane.spawn.rows;
         cols = found.pane.spawn.cols;
     }
-    defer self.allocator.free(session_id);
+    defer self.allocator.free(parent_id);
     defer if (cwd) |value| self.allocator.free(value);
 
     assert(parsed != .noop and parsed != .respawn_pane);
     switch (parsed) {
         // Both returned before the lookup above.
         .noop, .respawn_pane => {},
-        .split_window => |split| discardHandle(try self.splitPane(target_pane_id, split.axis, .{
+        .split_window => |split| discardHandle(try self.splitPane(parent_id, split.axis, .{
             .command = split.command,
             .cwd = cwd,
             .rows = rows,
             .cols = cols,
         })),
-        .new_window => |nw| discardHandle(try self.newWindow(session_id, .{
+        .new_window => |nw| discardHandle(try self.newWindow(parent_id, .{
             .title = nw.title,
             .command = nw.command,
             .cwd = cwd,
@@ -304,6 +305,24 @@ pub fn executeCommandLine(self: *Manager, line: []const u8, target_pane_id: []co
             .cols = cols,
         })),
     }
+}
+
+test "command and key dispatch resolve a session target before inheriting geometry" {
+    const a = std.testing.allocator;
+    var manager = Manager.init(a, std.testing.io, null);
+    defer manager.deinit();
+    var h = try manager.createSessionPane(.{ .shell = "/bin/sh", .command = "cat", .title = "work", .rows = 31 });
+    defer h.deinit();
+    try manager.executeCommandLine("new-window -n logs cat", "work");
+    try manager.bindKey("prefix", "%", "split-window -h cat", false);
+    const action = try manager.executeBinding("prefix", "%", h.session_id);
+    defer if (action) |text| a.free(text);
+    try std.testing.expect(action != null);
+    const active = manager.find("work") orelse return error.PaneNotFound;
+    defer active.release();
+    try std.testing.expectEqual(@as(u16, 31), active.vt.rows());
+    try std.testing.expectEqual(@as(usize, 3), manager.count());
+    try manager.checkInvariants(a);
 }
 
 test "mux key binding executes tmux-like split command" {

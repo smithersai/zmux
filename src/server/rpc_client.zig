@@ -157,9 +157,7 @@ pub fn switchMuxClient(self: *Server, connection: *ClientConnection, req: *const
     {
         self.routing_mutex.lockUncancelable(self.io);
         defer self.routing_mutex.unlock(self.io);
-        try self.manager.switchClient(client_id, target);
-
-        const native = self.manager.find(target) orelse return error.PaneNotFound;
+        const native = try self.manager.switchClientRetained(client_id, target);
         defer native.release();
         assert(native.id.len > 0);
 
@@ -222,8 +220,18 @@ pub fn subscribeEvents(self: *Server, connection: *ClientConnection, req: *const
     }
     assert(pane_ids.items.len <= panes_value.array.items.len);
 
+    if (protocol.isNotification(req)) return connection.setSubscriptions(all, pane_ids.items);
+    const response = try protocol.result(self.allocator, req.id_json, .{
+        .ok = true,
+        .all = all,
+        .panes = pane_ids.items,
+    });
+    defer self.allocator.free(response);
+    if (response.len > max_response_bytes) return error.LimitExceeded;
+    connection.write_mutex.lockUncancelable(self.io);
+    defer connection.write_mutex.unlock(self.io);
     try connection.setSubscriptions(all, pane_ids.items);
-    try self.reply(connection, req, .{ .ok = true, .all = all, .panes = pane_ids.items });
+    try connection.writeLocked(response);
 }
 
 /// `key.bind`: bind `key` in a table (default `prefix`) to a command and reply with the bindings.

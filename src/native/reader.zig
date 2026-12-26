@@ -187,6 +187,8 @@ fn handleOutput(self: *NativeSession, data: []const u8) void {
     self.mutex.lockUncancelable(self.io);
     const offset = self.scrollback.endOffset();
     self.scrollback.append(data);
+    var watch = self.exec_watch;
+    while (watch) |current| : (watch = current.next) current.feed(self.allocator, data);
     assert(self.scrollback.endOffset() == offset + data.len);
     self.recorder.recordChunk(self.allocator, self.io, data);
     vt_bridge.feedVtLocked(self, data, &osc_collector);
@@ -208,7 +210,7 @@ fn handleOutput(self: *NativeSession, data: []const u8) void {
             .generation = self.generation_value,
         } });
     }
-    if (std.mem.indexOfScalar(u8, data, 0x07) != null) {
+    if (osc_collector.bell) {
         _ = events.emitEvent(self, .{ .pane_bell = .{
             .pane_id = self.id,
             .last_bell_ms = now_ms,
@@ -239,18 +241,27 @@ fn finishReader(self: *NativeSession) void {
             .signal = exit.signal,
             .generation = self.generation_value,
         } });
-
-        self.stopInput();
-        self.input_mutex.lockUncancelable(self.io);
-        self.handle.close();
-        self.input_mutex.unlock(self.io);
     }
 
+    self.stopInput();
+    self.input_mutex.lockUncancelable(self.io);
+    if (self.handle.isReaped()) self.handle.close();
+    self.mutex.lockUncancelable(self.io);
+    self.recorder.stop();
+    self.reactor.deinit();
+    sys.close(self.stop_pipe[0]);
+    sys.close(self.stop_pipe[1]);
+    self.stop_pipe = .{ -1, -1 };
+    self.input_mutex.unlock(self.io);
+    const destroy = self.destroy_on_reader_exit.load(.seq_cst);
+    if (self.reader_thread) |thread| thread.detach();
+    self.reader_thread = null;
     self.reader_tid.store(0, .seq_cst);
     self.reader_finished.store(true, .seq_cst);
-
-    if (self.destroy_on_reader_exit.load(.seq_cst)) {
-        if (self.reader_thread) |thread| thread.detach();
+    self.state_changed.broadcast(self.io);
+    self.mutex.unlock(self.io);
+    // A waiting owner may free the session immediately after unlock.
+    if (destroy) {
         self.stopForOwnerRelease();
         session.freeResources(self);
     }
@@ -485,4 +496,84 @@ test "a descendant that never stops writing cannot postpone session_exited forev
     try rec.waitForExit(20_000);
     try std.testing.expectEqual(@as(?u32, 6), rec.exit_code);
     try std.testing.expectEqual(@as(usize, 1), rec.exitCount());
+}
+
+test "restore offset partitions output exactly at the VT snapshot" {
+    if (!supported_os) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const n = try testCreate(null, "exec cat", .{});
+    defer n.destroy();
+    handleOutput(n, "before");
+    const snap = try n.restoreSnapshot(a);
+    defer a.free(snap.bytes);
+    try std.testing.expectEqual(@as(u64, 6), snap.end);
+    handleOutput(n, "after");
+    const live = try n.scrollbackSliceSince(a, snap.end, 512);
+    defer a.free(live.tail.bytes);
+    try std.testing.expectEqualStrings("after", live.tail.bytes);
+    var copy = try @import("../vt.zig").Terminal.init(a, .{ .rows = n.vt.rows(), .cols = n.vt.cols() });
+    defer copy.deinit();
+    copy.feed(snap.bytes);
+    copy.feed(live.tail.bytes);
+    const text = try copy.plainText(a, .{});
+    defer a.free(text);
+    const expected = try n.plainText(a, .{});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, text);
+    try std.testing.expectEqual(n.scrollbackEndOffset(), live.tail.end_offset);
+}
+
+test "restore and formatted capture agree with live output while geometry changes" {
+    if (!supported_os) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const n = try testCreate(null, "exec cat", .{});
+    defer n.destroy();
+    try n.resize(52, 2);
+    const Writer = struct {
+        fn run(native: *NativeSession, failed: *std.atomic.Value(bool)) void {
+            for (0..32) |i| {
+                native.resize(if (i % 2 == 0) 60 else 52, 2) catch {
+                    failed.store(true, .seq_cst);
+                    return;
+                };
+                handleOutput(native, "x");
+                sys.sleepMs(1);
+            }
+        }
+    };
+    var failed: std.atomic.Value(bool) = .init(false);
+    {
+        const pending = try std.Thread.spawn(.{}, Writer.run, .{ n, &failed });
+        defer pending.join();
+        for (0..16) |_| {
+            const snap = try n.restoreSnapshot(a);
+            defer a.free(snap.bytes);
+            // The line fits both widths. Each byte must appear exactly once
+            // across the restore and the subsequent live offset range.
+            var copy = try @import("../vt.zig").Terminal.init(a, .{ .rows = 2, .cols = 60 });
+            defer copy.deinit();
+            copy.feed(snap.bytes);
+            const live = try n.scrollbackSliceSince(a, snap.end, 512);
+            defer a.free(live.tail.bytes);
+            copy.feed(live.tail.bytes);
+            const text = try copy.plainText(a, .{});
+            defer a.free(text);
+            try std.testing.expectEqual(live.tail.end_offset, @as(u64, text.len));
+            try std.testing.expectEqual(text.len, std.mem.count(u8, text, "x"));
+
+            const capture = try n.captureCells(a, 0);
+            defer a.free(capture.text);
+            defer a.free(capture.cells);
+            var cells = try std.json.parseFromSlice(std.json.Value, a, capture.cells, .{});
+            defer cells.deinit();
+            const row = cells.value.array.items[0].array.items;
+            for (row, 0..) |cell, i| {
+                const expected: []const u8 = if (i < capture.text.len) "x" else " ";
+                try std.testing.expectEqualStrings(expected, cell.object.get("char").?.string);
+            }
+            sys.sleepMs(1);
+        }
+    }
+    try std.testing.expect(!failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 32), n.scrollbackEndOffset());
 }

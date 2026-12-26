@@ -299,3 +299,44 @@ test "Grid insert/delete lines and chars respect scroll margins" {
     g.deleteChars(0, 0, 2, Style.default);
     try std.testing.expectEqual(@as(u21, '0'), g.cellAt(0, 0).cp);
 }
+
+test "ANSI restore preserves next printable across alternate exit and pending wrap" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "abcd", "abcd\x1b[?1049hxy界", "ab界" }) |input| {
+        var src = try Terminal.init(a, .{ .rows = 3, .cols = 4 });
+        defer src.deinit();
+        var dst = try Terminal.init(a, .{ .rows = 3, .cols = 4 });
+        defer dst.deinit();
+        src.feed(input);
+        const restore = try src.ansiRestore(a);
+        defer a.free(restore);
+        dst.feed("old");
+        dst.feed(restore);
+        for ([_][]const u8{ "e", "\x1b[?1049lf" }) |more| {
+            src.feed(more);
+            dst.feed(more);
+            for (src.activeGrid().cells, dst.activeGrid().cells) |x, y| try std.testing.expect(x.eql(y));
+            try std.testing.expectEqual(src.cur.row, dst.cur.row);
+            try std.testing.expectEqual(src.cur.col, dst.cur.col);
+        }
+    }
+}
+
+test "CSI insert and delete move whole glyphs and blank only split pairs" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "界\r\x1b[@", "A界\r\x1b[P", "aa界\r\x1b[@" }, 0..) |input, i| {
+        var term = try Terminal.init(a, .{ .rows = 1, .cols = 4 });
+        defer term.deinit();
+        term.feed(input);
+        const line = term.activeGrid().rowSlice(0);
+        if (i < 2) {
+            try std.testing.expect(line[1 - i].width == 2 and line[2 - i].isContinuation());
+        } else try std.testing.expectEqual(@as(u2, 1), line[3].width);
+        const restore = try term.ansiRestore(a);
+        defer a.free(restore);
+        var dst = try Terminal.init(a, .{ .rows = 1, .cols = 4 });
+        defer dst.deinit();
+        dst.feed(restore);
+        for (line, dst.activeGrid().rowSlice(0)) |x, y| try std.testing.expect(x.eql(y));
+    }
+}

@@ -17,6 +17,11 @@ const Modes = modes_mod.Modes;
 pub const max_rows: u16 = 512;
 /// Maximum supported viewport width in columns.
 pub const max_cols: u16 = 512;
+/// Dimensions representable without clamping either terminal axis.
+pub fn validSize(rows: u16, cols: u16) bool {
+    return rows > 0 and rows <= max_rows and cols > 0 and cols <= max_cols;
+}
+
 /// Default primary-screen scrollback ring capacity in lines.
 pub const default_scrollback: usize = sb_mod.default_scrollback;
 /// Hard upper bound on scrollback ring capacity in lines.
@@ -305,8 +310,8 @@ pub const Grid = struct {
         const n = @min(count, self.cols - col);
         if (n == 0) return;
         const blank = Cell.blankStyled(style);
-        self.clearWideOrphan(row, col, blank);
         const line = self.rowSliceMut(row);
+        if (line[col].isContinuation()) self.clearWideOrphan(row, col, blank);
         const tail_len = self.cols - col - n;
         if (tail_len > 0) {
             std.mem.copyBackwards(Cell, line[col + n .. self.cols], line[col .. col + tail_len]);
@@ -322,9 +327,9 @@ pub const Grid = struct {
         const n = @min(count, self.cols - col);
         if (n == 0) return;
         const blank = Cell.blankStyled(style);
-        self.clearWideOrphan(row, col, blank);
-        if (col + n < self.cols) self.clearWideOrphan(row, col + n, blank);
         const line = self.rowSliceMut(row);
+        if (line[col].isContinuation()) self.clearWideOrphan(row, col, blank);
+        if (col + n < self.cols and line[col + n].isContinuation()) self.clearWideOrphan(row, col + n, blank);
         const tail_len = self.cols - col - n;
         if (tail_len > 0) {
             std.mem.copyForwards(Cell, line[col .. col + tail_len], line[col + n .. self.cols]);

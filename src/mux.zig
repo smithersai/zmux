@@ -133,6 +133,7 @@ pub const Manager = struct {
     sink_idle: std.Io.Condition = .init,
     /// Broadcast when a respawn gate lifts.
     gate_changed: std.Io.Condition = .init,
+    sink_epoch: u64 = 0,
     /// Callbacks into `event_sink` or `respawn_listener` currently running or
     /// waiting on a respawn gate, from every native, attached or not.
     /// `clearEventSinks` waits for zero without allocating.
@@ -188,6 +189,10 @@ pub const Manager = struct {
     pub const detachClientRemote = attach.detachClientRemote;
     pub const takeDetachedClients = attach.takeDetachedClients;
     pub const switchClient = attach.switchClient;
+    pub const admitMutation = attach.admitMutation;
+    pub const switchClientRetained = attach.switchClientRetained;
+    pub const closePaneWithForce = layout_ops.closePaneWithForce;
+    pub const closeWindowWithForce = layout_ops.closeWindowWithForce;
     pub const resizePane = attach.resizePane;
     pub const setClientMode = layout_ops.setClientMode;
     pub const setSplitRatio = layout_ops.setSplitRatio;

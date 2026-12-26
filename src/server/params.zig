@@ -75,14 +75,16 @@ pub fn objectParam(params: ?Value, key: []const u8) !?Value {
     return value;
 }
 
-/// Terminal rows or columns: an integer in 1..65535, else `InvalidDimensions`.
+/// Terminal rows or columns: an integer in 1..512, else `InvalidDimensions`.
 pub fn dimensionParam(params: ?Value, key: []const u8, default: u16) !u16 {
     const value = paramValue(params, key) orelse return default;
     const integer = switch (value) {
         .integer => |n| n,
         else => return error.InvalidParams,
     };
-    if (integer < 1 or integer > std.math.maxInt(u16)) return error.InvalidDimensions;
+    const grid = @import("../vt.zig").grid;
+    const max = if (std.mem.eql(u8, key, "rows")) grid.max_rows else grid.max_cols;
+    if (integer < 1 or integer > max) return error.InvalidDimensions;
     const dimension: u16 = @intCast(integer);
     assert(dimension >= 1);
     return dimension;

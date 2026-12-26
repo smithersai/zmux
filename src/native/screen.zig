@@ -74,10 +74,22 @@ pub fn screenJson(self: *NativeSession, allocator: Allocator, opts: ScreenJsonOp
 
 /// Serialize the styled OpenRPC cell matrix for `include_scrollback` + visible rows.
 /// Scrollback rows keep the width they were stored with. Visible rows have `cols` cells.
+pub fn captureCells(self: *NativeSession, allocator: Allocator, lines: usize) !struct { text: []u8, cells: []u8 } {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const text = try vt_mod.renderPlainText(&self.vt, allocator, .{ .include_scrollback = lines });
+    errdefer allocator.free(text);
+    return .{ .text = text, .cells = try cellsLocked(self, allocator, lines) };
+}
+
+/// Serialize just the styled matrix.
 pub fn cellsJson(self: *NativeSession, allocator: Allocator, include_scrollback: usize) ![]u8 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    return cellsLocked(self, allocator, include_scrollback);
+}
 
+fn cellsLocked(self: *NativeSession, allocator: Allocator, include_scrollback: usize) ![]u8 {
     const g = self.vt.activeGrid();
     assert(g.rows >= 1 and g.cols >= 1);
     const sb_take = @min(include_scrollback, g.scrollbackCount());

@@ -77,7 +77,7 @@ fn parseReplayMode(val: []const u8) ?args.ReplayMode {
 
 fn parseU16Positive(val: []const u8, failure: ?*ParseFailure) ParseError!u16 {
     const parsed = std.fmt.parseInt(u16, val, 10) catch return failWith(failure, error.InvalidValue, val);
-    if (parsed == 0) return failWith(failure, error.InvalidValue, val);
+    if (parsed == 0 or parsed > 512) return failWith(failure, error.InvalidValue, val);
     assert(parsed >= 1);
     return parsed;
 }

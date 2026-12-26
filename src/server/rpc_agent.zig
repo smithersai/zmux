@@ -26,7 +26,8 @@ const paneIdParam = params_mod.paneIdParam;
 pub fn waitPane(self: *Server, connection: *ClientConnection, req: *const protocol.Request) !void {
     const params = req.params();
     const target = try paneIdParam(params) orelse return error.InvalidParams;
-    const opts = try parseWaitOptions(params, &connection.closed);
+    var opts = try parseWaitOptions(params, &connection.closed);
+    opts.peer_fd = connection.fd;
 
     const active = self.manager.find(target) orelse return error.PaneNotFound;
     defer active.release();
@@ -95,7 +96,15 @@ pub fn execPane(self: *Server, connection: *ClientConnection, req: *const protoc
     defer active.release();
     assert(active.id.len > 0 and timeout_ms >= 1);
 
-    var res = try active.execInPane(self.allocator, command, timeout_ms, capture_output, &connection.closed);
+    try rpc_session_mod.admitMutation(self, connection, req, active, null);
+    var res = try active.execWithPeer(
+        self.allocator,
+        command,
+        timeout_ms,
+        capture_output,
+        &connection.closed,
+        connection.fd,
+    );
     defer res.deinit(self.allocator);
 
     const out_b64 = try base64Encode(self.allocator, res.output);
@@ -154,6 +163,11 @@ pub fn recordPane(self: *Server, connection: *ClientConnection, req: *const prot
     defer active.release();
     assert(active.id.len > 0);
 
+    if (std.mem.eql(u8, action, "export")) {
+        const cast = try active.exportRecordingLimited(self.allocator, server_mod.max_response_bytes);
+        defer self.allocator.free(cast);
+        return self.reply(connection, req, .{ .paneId = active.id, .format = "asciicast-v2", .asciicast = cast });
+    }
     var status = if (std.mem.eql(u8, action, "start"))
         try active.startRecording(.{
             .path = path,
@@ -170,6 +184,7 @@ pub fn recordPane(self: *Server, connection: *ClientConnection, req: *const prot
     try self.reply(connection, req, .{
         .paneId = active.id,
         .recording = status.recording,
+        .fileState = @tagName(status.file_state),
         .path = status.path,
         .format = "asciicast-v2",
         .bytesWritten = status.bytes_written,
@@ -322,10 +337,32 @@ test "RPC: pane.wait, pane.exec, pane.signal, and pane.record work end-to-end" {
     defer r_dup.deinit();
     try ts.expectRpcError(&r_dup, -32000, "conflict", "RecordingActive");
 
+    try client.sendFmt("{{\"id\":51,\"method\":\"pane.exec\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"command\":\"printf 'REC_%s' OK\",\"timeoutMs\":5000}}}}\n", .{pane_id});
+    var recorded = try client.response(51);
+    defer recorded.deinit();
+    try std.testing.expectEqualStrings("REC_OK", (try ts.resultOf(&recorded)).get("output").?.string);
+
     try client.sendFmt("{{\"id\":6,\"method\":\"pane.record\",\"params\":{{\"paneId\":\"{s}\",\"action\":\"stop\"}}}}\n", .{pane_id});
     var r_stop = try client.response(6);
     defer r_stop.deinit();
     try std.testing.expect(!(try ts.resultOf(&r_stop)).get("recording").?.bool);
+    try client.sendFmt("{{\"id\":61,\"method\":\"pane.record\",\"params\":{{\"paneId\":\"{s}\"," ++
+        "\"action\":\"export\"}}}}\n", .{pane_id});
+    var exported = try client.response(61);
+    defer exported.deinit();
+    const cast = (try ts.resultOf(&exported)).get("asciicast").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, cast, "{\"version\":2,"));
+    var lines = std.mem.tokenizeScalar(u8, cast, '\n');
+    _ = lines.next();
+    var playback: std.ArrayList(u8) = .empty;
+    defer playback.deinit(allocator);
+    while (lines.next()) |line| {
+        var event = try std.json.parseFromSlice(Value, allocator, line, .{});
+        defer event.deinit();
+        try playback.appendSlice(allocator, event.value.array.items[2].string);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, playback.items, "REC_OK") != null);
 
     // pane.signal: deliver SIGUSR1 trapped by shell, verify output via pane.wait, reject invalid signal.
     try client.sendFmt("{{\"id\":7,\"method\":\"pane.signal\",\"params\":{{\"paneId\":\"{s}\",\"signal\":\"BOGUS\"}}}}\n", .{pane_id});
@@ -350,4 +387,31 @@ test "RPC: pane.wait, pane.exec, pane.signal, and pane.record work end-to-end" {
     var w2 = try client.response(11);
     defer w2.deinit();
     try std.testing.expect((try ts.resultOf(&w2)).get("matched").?.bool);
+}
+
+test "closing a caller cancels a quiet wait and releases its attachment" {
+    const ts = @import("test_support.zig");
+    const hooks = @import("fuzz_hooks.zig").fuzz_hooks;
+    const sys = @import("../sys.zig");
+    const a = std.testing.allocator;
+    var server = try hooks.initInMemoryServer(a, ts.test_io);
+    defer hooks.deinitInMemoryServer(&server);
+    var h = try server.manager.createSessionPane(.{ .shell = "/bin/sh", .command = "exec cat", .title = "quiet" });
+    defer h.deinit();
+    var client = try ts.TestClient.start(&server);
+    var stopped = false;
+    defer if (!stopped) client.stop();
+    try client.send("{\"id\":1,\"method\":\"client.attach\",\"params\":{\"paneId\":\"quiet\"}}\n");
+    var attached = try client.response(1);
+    defer attached.deinit();
+    _ = try ts.resultOf(&attached);
+    try client.send("{\"id\":2,\"method\":\"pane.wait\",\"params\":{\"paneId\":\"quiet\"," ++
+        "\"pattern\":\"no such output\",\"timeoutMs\":10000}}\n");
+    sys.sleepMs(50);
+    const start = sys.monotonicMs();
+    client.stop();
+    stopped = true;
+    try std.testing.expect(sys.monotonicMs() - start < 2000);
+    try std.testing.expectEqual(@as(usize, 0), server.connected_clients.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), server.manager.clients.items.len);
 }

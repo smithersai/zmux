@@ -54,6 +54,37 @@ pub fn infoSession(self: *Server, connection: *ClientConnection, req: *const pro
     try self.replyRaw(connection, req, info);
 }
 
+/// Infer a logical client only when the connection has one unambiguous
+/// attachment to this pane. Explicit IDs must belong to this connection.
+pub fn admitMutation(
+    self: *Server,
+    connection: *ClientConnection,
+    req: *const protocol.Request,
+    native: *@import("../native.zig").NativeSession,
+    size: ?@import("../mux/layout_ops.zig").EffectiveSize,
+) !void {
+    const requested = try optionalString(req.params(), "clientId");
+    self.routing_mutex.lockUncancelable(self.io);
+    defer self.routing_mutex.unlock(self.io);
+    // Routing keeps the selected client ID alive through admission. Drop
+    // the attachment lock before entering the manager or resizing the PTY.
+    var owner: ?[]const u8 = null;
+    {
+        connection.attachment_mutex.lockUncancelable(connection.io);
+        defer connection.attachment_mutex.unlock(connection.io);
+        for (connection.attachments.items) |route| {
+            if (!std.mem.eql(u8, native.id, route.pane_id)) continue;
+            if (requested) |id| {
+                if (!std.mem.eql(u8, id, route.client_id)) continue;
+            }
+            if (owner != null) return error.InvalidParams;
+            owner = route.client_id;
+        }
+        if (requested != null and owner == null) return error.ClientNotFound;
+    }
+    try self.manager.admitMutation(native, owner, size);
+}
+
 /// `session.resize`: set a session's terminal size (defaults 80x24).
 pub fn resizeSession(self: *Server, connection: *ClientConnection, req: *const protocol.Request) !void {
     const cols = try dimensionParam(req.params(), "cols", 80);
@@ -67,7 +98,7 @@ pub fn resizeSession(self: *Server, connection: *ClientConnection, req: *const p
     if (!active.isRunning()) return error.SessionTerminated;
     // Through the manager so the pane's spawn spec records the size and a
     // respawn comes back at the same dimensions.
-    try self.manager.resizePane(active.id, rows, cols);
+    try admitMutation(self, connection, req, active, .{ .rows = rows, .cols = cols });
     try self.replyOk(connection, req);
 }
 
@@ -117,6 +148,7 @@ pub fn sendSession(self: *Server, connection: *ClientConnection, req: *const pro
     const active = try self.requiredSession(req);
     defer active.release();
 
+    try admitMutation(self, connection, req, active, null);
     if (encoded) |data| {
         const bytes = base64Decode(self.allocator, data) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -138,6 +170,7 @@ pub fn sendKeySession(self: *Server, connection: *ClientConnection, req: *const 
 
     // `UnknownKey` maps to invalid params; I/O failures keep their own
     // kind through the shared error table.
+    try admitMutation(self, connection, req, active, null);
     try active.sendKey(key);
     try self.replyOk(connection, req);
 }

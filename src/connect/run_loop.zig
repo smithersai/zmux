@@ -44,6 +44,9 @@ pub const RunLoopOptions = struct {
     replay_end: ?u64 = null,
     detach_key: ?u8 = null,
     piped: bool = false,
+    read_only: bool = false,
+    /// Borrow and return the caller's stream cursor, including owned switch state.
+    tracked: ?*RunState = null,
     bootstrap_lines: []const []const u8 = &.{},
     io: std.Io,
 };
@@ -66,7 +69,7 @@ pub fn runLoop(
         .reader = reader,
         .allocator = allocator,
         .options = options,
-        .state = .{
+        .state = if (options.tracked) |state| state.* else .{
             .pane_id = options.pane_id,
             .client_id = options.client_id,
             .generation = options.generation,
@@ -84,7 +87,7 @@ pub fn runLoop(
 
 /// The interactive attach loop's state. `step` runs one poll turn; each
 /// phase of a turn is its own method.
-const RunLoop = struct {
+pub const RunLoop = struct {
     stdin_fd: posix.fd_t,
     stdout_fd: posix.fd_t,
     socket_fd: posix.fd_t,
@@ -112,8 +115,12 @@ const RunLoop = struct {
     }
 
     pub fn deinit(self: *RunLoop) void {
-        if (self.state.switched_pane) |pane| self.allocator.free(pane);
-        self.state.pending_sends.deinit(self.allocator);
+        if (self.options.tracked) |state| {
+            state.* = self.state;
+        } else {
+            if (self.state.switched_pane) |pane| self.allocator.free(pane);
+            self.state.pending_sends.deinit(self.allocator);
+        }
         self.outbound.bytes.deinit(self.allocator);
         if (self.pending_output) |bytes| self.allocator.free(bytes);
     }
@@ -121,7 +128,10 @@ const RunLoop = struct {
     /// One loop turn. Returns the outcome once the session is over.
     pub fn step(self: *RunLoop) !?RunOutcome {
         assert(self.output_sent == 0 or self.pending_output != null);
-        if (self.pending_output == null and (self.eof_outcome == null or self.state.pending_sends.count() != 0)) {
+        const buffered_detach = self.eof_outcome == .detached and self.reader.hasBufferedLine();
+        if (self.pending_output == null and
+            (self.eof_outcome == null or self.state.pending_sends.count() != 0 or buffered_detach))
+        {
             try self.drainLines();
         }
 
@@ -210,7 +220,7 @@ const RunLoop = struct {
             return diagnostic(self.options.io, "timed out waiting for session.send replies", .{});
         const idle = !awaiting_sends and self.outbound.pending().len == 0 and
             self.pending_output == null and self.partial_since == null;
-        if (self.stdin_eof and idle) {
+        if (self.stdin_eof and idle and !self.options.read_only) {
             const quiet_until = self.quiet_until orelse now + pipe_quiet_ms;
             self.quiet_until = quiet_until;
             if (now >= quiet_until) return .exited;
@@ -220,6 +230,7 @@ const RunLoop = struct {
 
     /// Queue `session.resize` after SIGWINCH (and once at start).
     pub fn queueResize(self: *RunLoop, can_queue: bool) !void {
+        if (self.options.read_only) return;
         self.resize_pending = g_winch_flag.swap(false, .seq_cst) or self.resize_pending;
         if (self.eof_outcome != null or !self.resize_pending or !can_queue) return;
         self.resize_pending = false;
@@ -227,6 +238,7 @@ const RunLoop = struct {
         assert(size.rows > 0 and size.cols > 0);
         try self.state.queue(self.allocator, &self.outbound, "session.resize", .{
             .sessionId = self.state.pane_id,
+            .clientId = if (self.options.tracked != null) self.state.client_id else null,
             .rows = size.rows,
             .cols = size.cols,
         });
@@ -295,9 +307,19 @@ const RunLoop = struct {
                 assert(bytes.len > 0);
                 const chord = if (self.options.detach_key) |key| std.mem.indexOfScalar(u8, bytes, key) else null;
                 const input = bytes[0 .. chord orelse bytes.len];
-                if (input.len != 0) {
+                if (!self.options.read_only and input.len != 0) {
                     const send_id = self.state.next_id;
-                    try self.state.queueSend(self.allocator, &self.outbound, input);
+                    if (self.options.tracked != null) {
+                        const encoded = try wire.base64Encode(self.allocator, input);
+                        defer self.allocator.free(encoded);
+                        try self.state.queue(self.allocator, &self.outbound, "session.send", .{
+                            .sessionId = self.state.pane_id,
+                            .clientId = self.state.client_id,
+                            .dataBase64 = encoded,
+                        });
+                    } else {
+                        try self.state.queueSend(self.allocator, &self.outbound, input);
+                    }
                     if (self.options.piped) {
                         if (self.state.pending_sends.count() == 0)
                             self.state.send_reply_deadline = sys.monotonicMs() + send_reply_timeout_ms;
@@ -495,4 +517,28 @@ test "run loop sends detach while a partial frame is pending" {
     defer alloc.free(detach);
     try std.testing.expect(std.mem.indexOf(u8, send, "\"id\":101,\"method\":\"session.send\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, detach, "\"id\":102,\"method\":\"client.detach\"") != null);
+}
+
+test "stalled detach and missing piped acknowledgements reach deadlines" {
+    var reader: LineReader = .{};
+    defer reader.deinit();
+    var loop: RunLoop = .{
+        .reader = &reader,
+        .allocator = std.testing.allocator,
+        .stdin_fd = -1,
+        .stdout_fd = -1,
+        .socket_fd = -1,
+        .options = .{ .pane_id = "p", .piped = true, .io = test_io },
+        .state = .{ .pane_id = "p", .client_id = "c", .generation = null, .next_offset = null },
+        .bootstrap_lines = &.{},
+        .stdin_unpollable = false,
+        .stdout_unpollable = false,
+    };
+    defer loop.deinit();
+    loop.eof_outcome = .detached;
+    try loop.outbound.append(std.testing.allocator, "input and detach\n");
+    loop.outbound.deadline = 0;
+    try std.testing.expectError(error.ReportedFailure, loop.checkDeadlines(false));
+    loop.outbound.bytes.clearRetainingCapacity();
+    try std.testing.expectError(error.ReportedFailure, loop.checkDeadlines(true));
 }
