@@ -10,21 +10,28 @@ Official zero-dependency Python 3.10+ SDK for the [zmux](https://github.com/smit
 - Both synchronous (`ZmuxClient`) and `asyncio` (`AsyncZmuxClient`) clients over `AF_UNIX`
 - Auto-spawn support for `zmuxd` with retry backoff and same-UID peer authentication
 - Bounded 16 MiB NDJSON framing with request ID correlation and clean notification queuing
-- Full coverage of all v0.4.0 D1-D6 RPC methods and notifications plus forward-compatible v0.5 and v0.6 helpers
+- Typed RPCs and notifications for sessions, windows and panes, including server-side waits and command execution
 - High-level `AttachedPane` and `AsyncAttachedPane` helpers with scrollback replay and offset deduplication, pattern or exit or idle waiting, and reconnect support
 
 ## Installation
 
-Install from the repository root or from the package directory:
+On macOS or Linux, run these commands from the repository root in a Python 3.10+ virtual environment. The Python package does not include the native daemon.
 
 ```sh
-pip install ./sdk/python
+python3 -m pip install ./sdk/python
+python3 - <<'PYTHON'
+import zmux
+print(zmux.__version__)
+PYTHON
 ```
 
-For local development without installing:
+The printed SDK version should match `[project].version` in `sdk/python/pyproject.toml`. To import from source without installing, run `export PYTHONPATH="$PWD/sdk/python"` from the repository root.
+
+The quickstarts use `spawn_daemon=True` to start `zmuxd` if the client cannot connect. Put the daemon on `PATH` or build it locally with Zig 0.17.1 and point the SDK at it.
 
 ```sh
-PYTHONPATH=sdk/python python3 -c "import zmux; print(zmux.__version__)"
+zig build
+export ZMUXD_BIN="$PWD/zig-out/bin/zmuxd"
 ```
 
 ## Synchronous quickstart
@@ -38,18 +45,21 @@ with ZmuxClient.connect(spawn_daemon=True) as client:
 
     created = client.create_session(
         "work",
-        command="sh",
+        command="/bin/sh",
         rows=30,
         cols=100,
     )
 
-    with client.attach(created.pane_id) as pane:
-        pane.send("echo READY_FROM_ZMUX", enter=True)
-        match = pane.wait_for(pattern="READY_FROM_ZMUX", timeout=5.0)
-        print("Matched:", match.match)
-
-    client.terminate_session(created.pane_id)
+    try:
+        with client.attach(created.pane_id) as pane:
+            pane.send("printf 'READY_FROM_%s\\n' ZMUX", enter=True)
+            match = pane.wait_for(pattern="READY_FROM_ZMUX", timeout=5.0)
+            print("Matched:", match.match)
+    finally:
+        client.terminate_session(created.session_id)
 ```
+
+Expect the daemon version and PID, then `Matched: READY_FROM_ZMUX`. The shell assembles the marker so the terminal echo of the command cannot satisfy the wait.
 
 ## Asyncio quickstart
 
@@ -60,20 +70,36 @@ from zmux import AsyncZmuxClient
 
 async def main() -> None:
     async with await AsyncZmuxClient.connect(spawn_daemon=True) as client:
-        created = await client.create_session("async-demo", command="sh")
-        async with await client.attach(created.pane_id) as pane:
-            await pane.send("echo HELLO_ASYNC", enter=True)
-            result = await pane.wait_for(pattern="HELLO_ASYNC", timeout=5.0)
-            print("Matched:", result.match)
-        await client.terminate_session(created.pane_id)
+        created = await client.create_session("async-demo", command="/bin/sh")
+        try:
+            async with await client.attach(created.pane_id) as pane:
+                await pane.send("printf 'HELLO_%s\\n' ASYNC", enter=True)
+                result = await pane.wait_for(pattern="HELLO_ASYNC", timeout=5.0)
+                print("Matched:", result.match)
+        finally:
+            await client.terminate_session(created.session_id)
 
 
 asyncio.run(main())
 ```
 
+The async example prints `Matched: HELLO_ASYNC`. Both examples detach from the pane and terminate the session, even if the wait times out.
+
+## Choosing a timeout
+
+`pane.wait_for(pattern="READY", timeout=5.0)` waits locally on the attached stream for up to five **seconds**. If the deadline expires, it raises `ZmuxTimeoutError`. A pane that exits first can return `matched=False`.
+
+For a server-side wait or command, use `client.wait_pane(pane_id, exit=True)` or `client.exec_pane(pane_id, "pwd")`. Both clients accept `timeout_ms` in **milliseconds**. The daemon defaults to 30 seconds. The SDK gives the daemon five extra seconds to reply and keeps at least the configured client timeout.
+
+| `timeout_ms` | Daemon limit | RPC limit with a 10-second client timeout |
+| --- | --- | --- |
+| `1_000` | 1 second | 10 seconds |
+| Omitted | 30 seconds | 35 seconds |
+| `60_000` | 60 seconds | 65 seconds |
+
 ## Streaming pane output
 
-Use `pane.output()` for streaming bytes cleanly with automatic deduplication against `replayBase64` and `replayEndOffset`:
+Inside an async function with a connected client and a pane ID, `pane.output()` yields byte chunks and suppresses duplicate replay data.
 
 ```python
 async with await client.attach(pane_id) as pane:
@@ -106,7 +132,7 @@ All SDK exceptions inherit from `ZmuxError`:
 
 ## Running tests
 
-Build `zmuxd` first, then run the full unit and live daemon integration test suite:
+From the repository root, build the CLI and daemon before running the unit and integration tests.
 
 ```sh
 zig build

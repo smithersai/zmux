@@ -4,14 +4,25 @@ Thin zero-dependency npm and bunx CLI launcher for [zmux](https://github.com/smi
 
 ## Usage
 
-Run directly via `bunx` or `npx`:
+Use Node.js 20 or later. The launcher can download native binaries for Linux and macOS on x64 or arm64. Automatic installation also requires `tar` on `PATH`.
+
+To try the launcher before the npm package or matching native release is available, run from the repository root with Zig 0.17.1.
+
+```sh
+zig build
+ZMUX_BIN="$PWD/zig-out/bin/zmux" node sdk/cli-npm/bin/zmux.mjs --version
+```
+
+This prints the native binary's version. If `ZMUX_BIN` points to a missing or non-executable file, the launcher stops. Correct the path or unset the variable before retrying.
+
+Once the package is available in your registry, run via `bunx` or `npx`.
 
 ```sh
 bunx @smithers/zmux-cli --version
-npx @smithers/zmux-cli ls
+npx @smithers/zmux-cli --version
 ```
 
-Or install globally:
+You can also install the launcher globally.
 
 ```sh
 npm install -g @smithers/zmux-cli
@@ -33,10 +44,12 @@ Any sibling `zmuxd` and `zmux-connect` binaries inside the verified tarball are 
 
 - `ZMUX_BIN`: Override the path to the native `zmux` binary
 - `ZMUX_CACHE_DIR`: Override the cache root directory (defaults to `~/.cache/zmux`)
-- `ZMUX_VERSION`: Override the release version to download
-- `ZMUX_RELEASE_BASE_URL`: Override the release download base URL (useful for mirrors or offline setups)
+- `ZMUX_VERSION`: Select the cached or downloaded release (defaults to the launcher package version). An explicit binary or a binary on `PATH` still wins.
+- `ZMUX_RELEASE_BASE_URL`: Set the directory URL containing `SHA256SUMS` and the release archives, for example on an internal mirror.
 
 ## Running tests
+
+From the repository root, run the launcher tests with local fixtures.
 
 ```sh
 node --test sdk/cli-npm/test/launcher.test.mjs
