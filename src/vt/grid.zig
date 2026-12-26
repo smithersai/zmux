@@ -305,7 +305,7 @@ pub const Grid = struct {
         const n = @min(count, self.cols - col);
         if (n == 0) return;
         const blank = Cell.blankStyled(style);
-        self.clearWideOrphan(row, col, blank);
+        self.splitWideBefore(row, col, blank);
         const line = self.rowSliceMut(row);
         const tail_len = self.cols - col - n;
         if (tail_len > 0) {
@@ -322,8 +322,8 @@ pub const Grid = struct {
         const n = @min(count, self.cols - col);
         if (n == 0) return;
         const blank = Cell.blankStyled(style);
-        self.clearWideOrphan(row, col, blank);
-        if (col + n < self.cols) self.clearWideOrphan(row, col + n, blank);
+        self.splitWideBefore(row, col, blank);
+        if (col + n < self.cols) self.splitWideBefore(row, col + n, blank);
         const line = self.rowSliceMut(row);
         const tail_len = self.cols - col - n;
         if (tail_len > 0) {
@@ -423,6 +423,12 @@ pub const Grid = struct {
         self.scroll_top = 0;
         self.scroll_bottom = r - 1;
         cur.row -= shift;
+        if (cur.pending_wrap and cur.col + 1 < c) {
+            // The deferred wrap belonged to the old right margin: the next
+            // glyph now fits in the column that was just added.
+            cur.col += 1;
+            cur.pending_wrap = false;
+        }
         cur.clamp(r, c);
         assert(self.cells.len == @as(usize, self.rows) * @as(usize, self.cols));
     }
@@ -451,6 +457,19 @@ pub const Grid = struct {
         cur.pending_wrap = false;
     }
 
+    /// Blank both halves of a wide glyph that straddles the boundary between
+    /// `col - 1` and `col`. A glyph that starts at `col` is left intact, so
+    /// callers that shift cells can move it as a unit.
+    fn splitWideBefore(self: *Grid, row: u16, col: u16, blank: Cell) void {
+        assert(row < self.rows and col < self.cols);
+        const line = self.rowSliceMut(row);
+        if (!line[col].isContinuation()) return;
+        if (col > 0 and line[col - 1].width == 2) line[col - 1] = blank;
+        line[col] = blank;
+    }
+
+    /// Blank the other half of a wide glyph before the cell at `col` is
+    /// overwritten.
     fn clearWideOrphan(self: *Grid, row: u16, col: u16, blank: Cell) void {
         assert(row < self.rows and col < self.cols);
         const line = self.rowSliceMut(row);
@@ -509,4 +528,81 @@ test "Grid resize preserves cursor content, clips split wide chars, and archives
     try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, 2).cp);
     try std.testing.expectEqual(@as(usize, 2), g.scrollbackCount());
     try std.testing.expectEqual(@as(u21, 'T'), g.scrollbackLine(0)[0].cp);
+}
+
+fn expectRowCps(g: *const Grid, row: u16, expected: []const u21) !void {
+    try std.testing.expectEqual(@as(usize, g.cols), expected.len);
+    for (expected, 0..) |cp, col| {
+        const cell = g.cellAt(row, @intCast(col));
+        // 0 marks the continuation half of the wide glyph to its left.
+        if (cp == 0) {
+            try std.testing.expect(cell.isContinuation());
+            try std.testing.expectEqual(@as(u2, 2), g.cellAt(row, @intCast(col - 1)).width);
+        } else {
+            try std.testing.expect(!cell.isContinuation());
+            try std.testing.expectEqual(cp, cell.cp);
+        }
+    }
+}
+
+fn wideRowGrid() !Grid {
+    var g = try Grid.init(std.testing.allocator, 1, 6, 0);
+    var cur: Cursor = .{};
+    const modes: Modes = .{};
+    g.putChar(&cur, &modes, 'a', 1);
+    g.putChar(&cur, &modes, 0x4E2D, 2);
+    g.putChar(&cur, &modes, 'b', 1);
+    g.putChar(&cur, &modes, 0x6587, 2);
+    return g;
+}
+
+test "Grid insertChars shifts whole wide glyphs and only blanks split ones" {
+    const wide: u21 = 0x4E2D;
+    // Boundary in front of the glyph: it moves intact, the last glyph falls off.
+    var before = try wideRowGrid();
+    defer before.deinit();
+    before.insertChars(0, 1, 1, Style.default);
+    try expectRowCps(&before, 0, &.{ 'a', ' ', wide, 0, 'b', ' ' });
+
+    // Boundary inside the glyph: both halves are blanked.
+    var inside = try wideRowGrid();
+    defer inside.deinit();
+    inside.insertChars(0, 2, 1, Style.default);
+    try expectRowCps(&inside, 0, &.{ 'a', ' ', ' ', ' ', 'b', ' ' });
+
+    // The last two columns only have room for the glyph that ends there.
+    var edge = try wideRowGrid();
+    defer edge.deinit();
+    edge.insertChars(0, 0, 2, Style.default);
+    try expectRowCps(&edge, 0, &.{ ' ', ' ', 'a', wide, 0, 'b' });
+    edge.insertChars(0, 5, 1, Style.default);
+    try expectRowCps(&edge, 0, &.{ ' ', ' ', 'a', wide, 0, ' ' });
+}
+
+test "Grid deleteChars pulls whole wide glyphs left and only blanks split ones" {
+    const wide: u21 = 0x4E2D;
+    const tail: u21 = 0x6587;
+    // Deleting up to a glyph keeps it.
+    var before = try wideRowGrid();
+    defer before.deinit();
+    before.deleteChars(0, 0, 1, Style.default);
+    try expectRowCps(&before, 0, &.{ wide, 0, 'b', tail, 0, ' ' });
+
+    // Deleting half of a glyph blanks the half that survives.
+    var half = try wideRowGrid();
+    defer half.deinit();
+    half.deleteChars(0, 1, 1, Style.default);
+    try expectRowCps(&half, 0, &.{ 'a', ' ', 'b', tail, 0, ' ' });
+
+    // Starting on a continuation blanks the lead that stays behind.
+    var inside = try wideRowGrid();
+    defer inside.deinit();
+    inside.deleteChars(0, 2, 1, Style.default);
+    try expectRowCps(&inside, 0, &.{ 'a', ' ', 'b', tail, 0, ' ' });
+
+    // Deleting everything to the margin leaves only blanks behind.
+    var all = try wideRowGrid();
+    defer all.deinit();
+    all.deleteChars(0, 1, 5, Style.default);
+    try expectRowCps(&all, 0, &.{ 'a', ' ', ' ', ' ', ' ', ' ' });
 }

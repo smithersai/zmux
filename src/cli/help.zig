@@ -119,6 +119,7 @@ pub fn usageText() []const u8 {
         \\                     --detach-key KEY, --readonly, --replay raw|vt)
         \\  ssh <host> [name]  Attach over SSH tunnel with auto-reconnect and offset resume
         \\                     (--remote-socket PATH, --ssh-opt OPT, --detach-key KEY, --readonly)
+        \\                     Needs a running remote zmuxd (default socket /tmp/zmux-remote.sock)
         \\
         \\Session and pane commands:
         \\  new [name]         Create session (--command CMD, --cwd DIR, --rows N, --cols N)
@@ -137,7 +138,7 @@ pub fn usageText() []const u8 {
         \\  kill <id>          Terminate session
         \\  rename <id> <name> Rename session
         \\  events             Stream live NDJSON events (--panes a,b)
-        \\  record <id> <act>  Record asciicast v2 (start|stop|export|status, --out FILE)
+        \\  record <id> <act>  Record asciicast v2 (start|stop|status, --out FILE)
         \\  shutdown           Stop the local zmuxd daemon
         \\
         \\Integrations and diagnostics:

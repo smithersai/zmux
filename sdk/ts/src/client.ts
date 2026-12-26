@@ -82,7 +82,10 @@ export interface ZmuxClientOptions {
   daemonIdleSeconds?: number;
   /** Max time to wait when connecting or auto-spawning `zmuxd` (default 4000 ms). */
   connectTimeoutMs?: number;
-  /** Default per-RPC timeout in milliseconds (default 15000 ms). */
+  /**
+   * Default per-RPC timeout in milliseconds (default 15000 ms). `pane.wait` and
+   * `pane.exec` wait at least their own `timeoutMs` plus 5000 ms.
+   */
   defaultRequestTimeoutMs?: number;
   /** Maximum NDJSON frame size in bytes (default 16 MiB). */
   maxFrameBytes?: number;
@@ -107,6 +110,25 @@ interface NotificationIteratorState {
   queue: ZmuxNotification[];
   waiting: ((res: IteratorResult<ZmuxNotification>) => void) | null;
   done: boolean;
+}
+
+/** Timeout zmuxd applies to `pane.wait` and `pane.exec` when `timeoutMs` is omitted. */
+const SERVER_WAIT_DEFAULT_MS = 30_000;
+const SERVER_WAIT_GRACE_MS = 5_000;
+/** Longest delay `setTimeout` accepts before it fires immediately. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Keep the client from giving up on `pane.wait` and `pane.exec` before zmuxd does. */
+function implicitTimeoutMs(
+  method: string,
+  params: Record<string, unknown> | undefined,
+  configuredMs: number,
+): number {
+  if (method !== "pane.wait" && method !== "pane.exec") return configuredMs;
+  if (!(configuredMs > 0)) return configuredMs;
+  const requested = params?.timeoutMs;
+  const serverMs = typeof requested === "number" && requested > 0 ? requested : SERVER_WAIT_DEFAULT_MS;
+  return Math.min(Math.max(configuredMs, serverMs + SERVER_WAIT_GRACE_MS), MAX_TIMER_MS);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -331,7 +353,7 @@ export class ZmuxClient {
     }
 
     const id = this.nextId++;
-    const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs;
+    const timeoutMs = options?.timeoutMs ?? implicitTimeoutMs(method, params, this.defaultRequestTimeoutMs);
     const payload =
       params !== undefined
         ? JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"
@@ -472,7 +494,7 @@ export class ZmuxClient {
   }
 
   sendKey(params: SessionSendKeyParams, options?: RpcCallOptions): Promise<OkResult> {
-    return this.call<OkResult>("session.sendKey", params as Record<string, unknown>, options);
+    return this.call<OkResult>("session.sendKey", { ...params }, options);
   }
 
   renameSession(params: SessionRenameParams, options?: RpcCallOptions): Promise<MuxSnapshot> {
@@ -546,19 +568,19 @@ export class ZmuxClient {
     const body = Array.isArray(params) ? { panes: params } : params;
     return this.call<SubscribeEventsResult>(
       "events.subscribe",
-      body as Record<string, unknown>,
+      { ...body },
       options,
     );
   }
 
   bindKey(params: KeyBindParams, options?: RpcCallOptions): Promise<KeyBinding[]> {
-    return this.call<KeyBinding[]>("key.bind", params as Record<string, unknown>, options);
+    return this.call<KeyBinding[]>("key.bind", { ...params }, options);
   }
 
   dispatchKey(params: KeyDispatchParams, options?: RpcCallOptions): Promise<KeyDispatchResult> {
     return this.call<KeyDispatchResult>(
       "key.dispatch",
-      params as Record<string, unknown>,
+      { ...params },
       options,
     );
   }
@@ -587,11 +609,11 @@ export class ZmuxClient {
   }
 
   execPane(params: PaneExecParams, options?: RpcCallOptions): Promise<PaneExecResult> {
-    return this.call<PaneExecResult>("pane.exec", params as Record<string, unknown>, options);
+    return this.call<PaneExecResult>("pane.exec", { ...params }, options);
   }
 
   signalPane(params: PaneSignalParams, options?: RpcCallOptions): Promise<PaneSignalResult> {
-    return this.call<PaneSignalResult>("pane.signal", params as Record<string, unknown>, options);
+    return this.call<PaneSignalResult>("pane.signal", { ...params }, options);
   }
 
   closePane(params: string | PaneCloseParams, options?: RpcCallOptions): Promise<MuxSnapshot> {
@@ -632,7 +654,7 @@ export class ZmuxClient {
   }
 
   recordPane(params: PaneRecordParams, options?: RpcCallOptions): Promise<PaneRecordResult> {
-    return this.call<PaneRecordResult>("pane.record", params as Record<string, unknown>, options);
+    return this.call<PaneRecordResult>("pane.record", { ...params }, options);
   }
 
   // -------------------------------------------------------------------------

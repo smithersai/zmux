@@ -266,10 +266,14 @@ pub fn execInPane(
     assert(start_marker.len > 0 and end_prefix.len > 0);
 
     const start_offset = self.scrollbackEndOffset();
+    // `eval` parses the command on its own, so a trailing `&`, a `#` comment, or
+    // a heredoc cannot swallow the end sentinel that follows it on the line.
+    const quoted = try std.mem.replaceOwned(u8, allocator, trimmed, "'", "'\\''");
+    defer allocator.free(quoted);
     const wrapped = try std.fmt.allocPrint(
         allocator,
-        "printf '__ZMUX_%s__\\n' '{s}'; {s}; __zmux_ec=$?; printf '\\n__ZMUX_%s:%d__\\n' '{s}' \"$__zmux_ec\"",
-        .{ s_part, trimmed, e_part },
+        "printf '__ZMUX_%s__\\n' '{s}'; eval '{s}'; __zmux_ec=$?; printf '\\n__ZMUX_%s:%d__\\n' '{s}' \"$__zmux_ec\"",
+        .{ s_part, quoted, e_part },
     );
     defer allocator.free(wrapped);
     try self.send(wrapped, true);
@@ -360,15 +364,28 @@ pub fn findMatch(haystack: []const u8, pattern: []const u8, use_regex: bool) ?[]
         assert(end <= haystack.len);
         return haystack[0..end];
     }
+    // Jump between literal-prefix hits so bytes that cannot start a match cost no steps.
+    const prefix = literalPrefix(pattern);
     var start: usize = 0;
     while (start <= haystack.len) : (start += 1) {
         if (steps >= regex_max_steps) return null;
+        start = std.mem.indexOfPos(u8, haystack, start, prefix) orelse return null;
         if (matchHere(pattern, haystack, start, &steps)) |end| {
             assert(end >= start and end <= haystack.len);
             return haystack[start..end];
         }
     }
     return null;
+}
+
+/// Leading bytes of `pattern` that every match must start with verbatim.
+fn literalPrefix(pattern: []const u8) []const u8 {
+    const end = std.mem.indexOfAny(u8, pattern, "\\.[$*+?") orelse return pattern;
+    // A quantifier applies to the byte before it, so that byte is not fixed.
+    const quantified = end > 0 and std.mem.indexOfScalar(u8, "*+?", pattern[end]) != null;
+    const prefix = pattern[0 .. end - @intFromBool(quantified)];
+    assert(prefix.len < pattern.len);
+    return prefix;
 }
 
 fn matchHere(pat: []const u8, text: []const u8, pos: usize, steps: *usize) ?usize {
@@ -474,6 +491,36 @@ test "findMatch supports literal substring and bounded regex matching" {
     try std.testing.expectEqualStrings("99", findMatch("exit=99", "\\d+$", true).?);
 }
 
+test "literalPrefix keeps only bytes every match must start with" {
+    try std.testing.expectEqualStrings("__ZMUX_E_0f:", literalPrefix("__ZMUX_E_0f:[0-9]+__"));
+    try std.testing.expectEqualStrings("abc", literalPrefix("abc"));
+    try std.testing.expectEqualStrings("ab", literalPrefix("abc*"));
+    try std.testing.expectEqualStrings("ab", literalPrefix("abc?d"));
+    try std.testing.expectEqualStrings("exit", literalPrefix("exit$"));
+    for ([_][]const u8{ "", "$", "a+b", "+a", ".a", "\\da", "[ab]c" }) |pattern| {
+        try std.testing.expectEqualStrings("", literalPrefix(pattern));
+    }
+    try std.testing.expectEqualStrings("ac", findMatch("xxac", "ab?c", true).?);
+    try std.testing.expectEqualStrings("+a", findMatch("x+a", "+a", true).?);
+}
+
+test "findMatch reaches a literal-prefixed regex past the step budget" {
+    const allocator = std.testing.allocator;
+    const pattern = "__ZMUX_E_0f:[0-9]+__";
+    const marker = "__ZMUX_E_0f:7__";
+    for ([_]u8{ 'x', '_' }) |filler| {
+        const text = try allocator.alloc(u8, 2 * regex_max_steps + marker.len);
+        defer allocator.free(text);
+        @memset(text, filler);
+        @memcpy(text[text.len - marker.len ..], marker);
+        try std.testing.expectEqualStrings(marker, findMatch(text, pattern, true).?);
+        // A marker still arriving must not match at any split point.
+        for (1..marker.len + 1) |missing| {
+            try std.testing.expect(findMatch(text[0 .. text.len - missing], pattern, true) == null);
+        }
+    }
+}
+
 test "waitCondition resolves pattern, regex, OSC prompt/status, idle, exit, and timeout" {
     const harness = @import("harness.zig");
     if (!harness.supported_os) return error.SkipZigTest;
@@ -533,4 +580,59 @@ test "execInPane collects command exit code and stdout without input-echo false 
     try std.testing.expect(!r7.timed_out);
     try std.testing.expectEqual(@as(?i32, 7), r7.exit_code);
     try std.testing.expectEqual(@as(usize, 0), r7.output.len);
+}
+
+test "execInPane completes commands that end in a background job, comment, or heredoc" {
+    const harness = @import("harness.zig");
+    if (!harness.supported_os) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const native = try NativeSession.create(allocator, std.testing.io, .{
+        .id = "exec-wrap-test",
+        .shell = "/bin/sh",
+        .env = &.{ "HOME=/nonexistent", "PS1=$ " },
+    });
+    defer native.destroy();
+    const cases = [_]struct { command: []const u8, output: []const u8, exit_code: i32 = 0 }{
+        .{ .command = "true &", .output = "" },
+        .{ .command = "printf 'NOTED' # trailing comment", .output = "NOTED" },
+        .{ .command = "printf \"it's %s\" 'quoted'", .output = "it's quoted" },
+        .{ .command = "cat <<EOF\nHEREDOC_BODY\nEOF", .output = "HEREDOC_BODY" },
+        .{ .command = "ZMUX_KEPT=kept; (exit 5) # status", .output = "", .exit_code = 5 },
+        .{ .command = "printf \"$ZMUX_KEPT\"", .output = "kept" },
+    };
+    for (cases) |case| {
+        var res = try native.execInPane(allocator, case.command, 5_000, true, null);
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.timed_out);
+        try std.testing.expectEqual(@as(?i32, case.exit_code), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, case.output) != null);
+    }
+}
+
+test "execInPane returns promptly after large output and still reports real timeouts" {
+    const harness = @import("harness.zig");
+    if (!harness.supported_os) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    const native = try NativeSession.create(allocator, std.testing.io, .{
+        .id = "exec-large-test",
+        .shell = "/bin/sh",
+        .env = &.{ "HOME=/nonexistent", "PS1=$ ", "PATH=/usr/bin:/bin" },
+    });
+    defer native.destroy();
+
+    const timeout_ms: u64 = 20_000;
+    const fill = "head -c 300000 /dev/zero | tr '\\0' _";
+    var done = try native.execInPane(allocator, fill ++ "; (exit 7)", timeout_ms, true, null);
+    defer done.deinit(allocator);
+    try std.testing.expect(!done.timed_out);
+    try std.testing.expect(done.duration_ms < timeout_ms);
+    try std.testing.expectEqual(@as(?i32, 7), done.exit_code);
+    try std.testing.expectEqual(@as(usize, 300_000), done.output.len);
+
+    var late = try native.execInPane(allocator, fill ++ "; sleep 30", 1_000, false, null);
+    defer late.deinit(allocator);
+    try std.testing.expect(late.timed_out);
+    try std.testing.expect(late.duration_ms >= 1_000);
+    try std.testing.expectEqual(@as(?i32, null), late.exit_code);
 }

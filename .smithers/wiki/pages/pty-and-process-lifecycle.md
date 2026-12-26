@@ -30,3 +30,7 @@ Even when a pane's shell dies unexpectedly (for example `SIGKILL` from outside `
 ## Stream finalization and slow sinks
 
 When a child exits while output still sits in the kernel PTY buffer, `src/native.zig` drains buffered bytes through the scrollback ring and event sink before emitting the final `session_exited` event. Re-entrant sink barriers guarantee contiguous monotonic offsets and prevent use-after-free during concurrent client detach or pane teardown.
+
+## Matching the command completion marker
+
+`pane.exec` waits for the shell to print a completion marker with the exit status. For an unanchored regular expression, `src/native/wait.zig` locates the required literal prefix before it spends the matcher's step budget. The full pattern still has to match at that offset. A long output stream can therefore contain the marker beyond the first 100,000 bytes. The same rule applies to `pane.wait`.

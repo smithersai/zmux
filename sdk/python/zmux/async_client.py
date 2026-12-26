@@ -14,6 +14,7 @@ from ._transport import (
     build_attach_params,
     build_create_params,
     build_send_params,
+    long_poll_timeout,
     match_pattern,
     spawn_daemon_detached,
     verify_peer_euid,
@@ -343,29 +344,35 @@ class AsyncAttachedPane:
 
         if self._client.is_closed:
             await self._client._reconnect_socket()
-        elif not self.detached:
+        elif not self.detached and self in self._client._attached_panes:
             try:
-                await self._client.detach(self.client_id)
+                await self.detach()
             except (ZmuxRpcError, ZmuxConnectionError, ZmuxTimeoutError):
                 pass
 
         try:
-            result = await self._client.attach_raw(
-                self.pane_id,
-                rows=target_rows,
-                cols=target_cols,
-                resume_from_offset=self.cursor_offset,
-                resume_generation=self.generation,
+            return await self._client._call(
+                "client.attach",
+                build_attach_params(
+                    self.pane_id,
+                    rows=target_rows,
+                    cols=target_cols,
+                    resume_from_offset=self.cursor_offset,
+                    resume_generation=self.generation,
+                ),
+                on_attach=self._apply_reconnect,
             )
         except ZmuxRpcError as exc:
             if not exc.is_invalid_params:
                 raise
-            result = await self._client.attach_raw(
-                self.pane_id,
-                rows=target_rows,
-                cols=target_cols,
+            return await self._client._call(
+                "client.attach",
+                build_attach_params(self.pane_id, rows=target_rows, cols=target_cols),
+                on_attach=self._apply_reconnect,
             )
 
+    def _apply_reconnect(self, result: AttachResult) -> AttachResult:
+        delta = self._reassembler.apply_reconnect(result)
         self._attach_result = result
         self.client_id = result.client_id
         self.session_id = result.session_id
@@ -378,12 +385,10 @@ class AsyncAttachedPane:
         self.signal = result.signal
         self.detached = False
         self.detach_reason = None
-        self._client._register_attached_pane(self)
-
-        delta = self._reassembler.apply_reconnect(result)
         if delta:
             self._pending_chunks.append(delta)
-            self._wakeup.set()
+        self._client._register_attached_pane(self)
+        self._wakeup.set()
         return result
 
 
@@ -417,7 +422,8 @@ class AsyncZmuxClient:
 
         self._decoder: FrameDecoder = FrameDecoder(max_frame_bytes=max_frame_bytes)
         self._next_id: int = 1
-        self._pending: dict[int | str, asyncio.Future[Any]] = {}
+        self._pending: dict[int | str, tuple[asyncio.Future[Any], Callable[[AttachResult], Any] | None]] = {}
+        self._abandoned_attaches: set[int | str] = set()
         self._listeners: list[AsyncNotificationCallback] = []
         self._notification_queues: list[asyncio.Queue[Notification | None]] = []
         self._attached_panes: list[AsyncAttachedPane] = []
@@ -548,6 +554,7 @@ class AsyncZmuxClient:
         self._reader = reader
         self._writer = writer
         self._decoder = FrameDecoder(max_frame_bytes=self._max_frame_bytes)
+        self._attached_panes.clear()
         self._closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
 
@@ -564,6 +571,7 @@ class AsyncZmuxClient:
         if self._closed and self._writer is None and self._reader_task is None:
             return
         self._closed = True
+        self._abandoned_attaches.clear()
 
         task = self._reader_task
         self._reader_task = None
@@ -628,7 +636,7 @@ class AsyncZmuxClient:
     def _fail_pending(self, exc: Exception) -> None:
         pending = list(self._pending.values())
         self._pending.clear()
-        for fut in pending:
+        for fut, _ in pending:
             if not fut.done():
                 fut.set_exception(exc)
 
@@ -648,6 +656,7 @@ class AsyncZmuxClient:
                 if not chunk:
                     self._decoder.check_eof()
                     self._closed = True
+                    self._abandoned_attaches.clear()
                     self._fail_pending(ZmuxConnectionError("zmuxd closed connection"))
                     self._wake_all_consumers()
                     return
@@ -657,6 +666,7 @@ class AsyncZmuxClient:
             raise
         except Exception as exc:
             self._closed = True
+            self._abandoned_attaches.clear()
             err = exc if isinstance(exc, (ZmuxConnectionError, ZmuxProtocolError, ZmuxRpcError)) else ZmuxConnectionError(
                 f"async socket read error: {exc}"
             )
@@ -682,13 +692,30 @@ class AsyncZmuxClient:
                 self._fail_pending(ZmuxRpcError.from_rpc_error(frame["error"]))
                 return
             if isinstance(req_id, (int, str)) and not isinstance(req_id, bool):
-                fut = self._pending.pop(req_id, None)
-                if fut is None or fut.done():
+                if req_id in self._abandoned_attaches:
+                    self._abandoned_attaches.remove(req_id)
+                    result = frame.get("result")
+                    if isinstance(result, dict) and "error" not in frame and self._writer is not None:
+                        client_id = result.get("clientId")
+                        if isinstance(client_id, str):
+                            self._discard_attach(self._writer, client_id)
                     return
+                pending = self._pending.pop(req_id, None)
+                if pending is None:
+                    return
+                fut, on_attach = pending
                 if "error" in frame and isinstance(frame["error"], dict):
                     fut.set_exception(ZmuxRpcError.from_rpc_error(frame["error"]))
                 elif "result" in frame:
-                    fut.set_result(frame["result"])
+                    try:
+                        result = frame["result"]
+                        # Install pane state before dispatching the next frame from this read.
+                        if on_attach is not None:
+                            result = on_attach(AttachResult.from_dict(result))
+                    except Exception as exc:
+                        fut.set_exception(exc)
+                    else:
+                        fut.set_result(result)
                 else:
                     fut.set_exception(ZmuxProtocolError(f"JSON-RPC reply missing 'result' and 'error': {frame!r}"))
                 return
@@ -718,7 +745,41 @@ class AsyncZmuxClient:
         timeout: float | None = None,
     ) -> Any:
         """Send a JSON-RPC request and await its decoded `result` payload."""
-        if self.is_closed or self._writer is None:
+        return await self._call(method, params, timeout=timeout)
+
+    @staticmethod
+    async def _await_rpc_future(fut: asyncio.Future[Any], timeout: float | None) -> Any:
+        # asyncio.wait preserves cancellation even if the future just completed.
+        try:
+            done, _ = await asyncio.wait((fut,), timeout=timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            return fut.result()
+        finally:
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                fut.exception()
+
+    def _discard_attach(self, writer: asyncio.StreamWriter, client_id: str) -> None:
+        if self.is_closed or writer is not self._writer:
+            return
+        # Dispatch cannot await the reader or write lock. Write one complete notification.
+        try:
+            writer.write(encode_request("client.detach", {"clientId": client_id}, is_notification=True))
+        except OSError:
+            pass
+
+    async def _call(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        *,
+        timeout: float | None = None,
+        on_attach: Callable[[AttachResult], Any] | None = None,
+    ) -> Any:
+        writer = self._writer
+        if self.is_closed or writer is None:
             raise ZmuxConnectionError("zmux async client connection is closed")
 
         request_id = self._next_id
@@ -728,23 +789,37 @@ class AsyncZmuxClient:
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
-        self._pending[request_id] = fut
+        self._pending[request_id] = fut, on_attach
+        sent = False
+        completed = False
 
         try:
             async with self._write_lock:
-                self._writer.write(payload)
-                await asyncio.wait_for(self._writer.drain(), timeout=effective_timeout)
-            return await asyncio.wait_for(fut, timeout=effective_timeout)
+                if self.is_closed or writer is not self._writer:
+                    raise ZmuxConnectionError("zmux async client connection is closed")
+                writer.write(payload)
+                sent = True
+                await self._await_rpc_future(asyncio.create_task(writer.drain()), effective_timeout)
+            result = await self._await_rpc_future(fut, effective_timeout)
+            completed = True
+            return result
         except asyncio.TimeoutError as exc:
-            self._pending.pop(request_id, None)
             raise ZmuxTimeoutError(f"timed out waiting for RPC {method!r} reply") from exc
         except OSError as exc:
-            self._pending.pop(request_id, None)
             await self.close()
             raise ZmuxConnectionError(f"socket write failed during {method!r}: {exc}") from exc
-        except BaseException:
-            self._pending.pop(request_id, None)
-            raise
+        finally:
+            pending = self._pending.pop(request_id, None)
+            if fut.done() and not fut.cancelled():
+                if fut.exception() is None and not completed:
+                    result = fut.result()
+                    if isinstance(result, AsyncAttachedPane):
+                        self._unregister_attached_pane(result)
+                        if not result.detached:
+                            self._discard_attach(writer, result.client_id)
+            elif on_attach is not None and sent and pending is not None and writer is self._writer and not self.is_closed:
+                # The reply can still arrive. Keep only its ID for daemon-side cleanup.
+                self._abandoned_attaches.add(request_id)
 
     # -----------------------------------------------------------------------
     # v0.4.0 D1-D6 RPC methods
@@ -942,7 +1017,7 @@ class AsyncZmuxClient:
         resize_policy: str | None = None,
         replay_mode: str | None = None,
     ) -> AsyncAttachedPane:
-        result = await self.attach_raw(
+        params = build_attach_params(
             target,
             rows=rows,
             cols=cols,
@@ -953,7 +1028,7 @@ class AsyncZmuxClient:
             resize_policy=resize_policy,
             replay_mode=replay_mode,
         )
-        return AsyncAttachedPane(self, result)
+        return await self._call("client.attach", params, on_attach=lambda result: AsyncAttachedPane(self, result))
 
     async def detach(self, client_id: str) -> bool:
         res = await self.call("client.detach", {"clientId": client_id})
@@ -1038,7 +1113,7 @@ class AsyncZmuxClient:
             params["promptState"] = prompt_state
         if timeout_ms is not None:
             params["timeoutMs"] = timeout_ms
-        rpc_timeout = None if timeout_ms is None else max(self._default_timeout, (timeout_ms / 1000.0) + 5.0)
+        rpc_timeout = long_poll_timeout(self._default_timeout, timeout_ms)
         return WaitResult.from_dict(await self.call("pane.wait", params, timeout=rpc_timeout))
 
     async def exec_pane(
@@ -1051,7 +1126,7 @@ class AsyncZmuxClient:
         params: dict[str, Any] = {"paneId": target, "command": command}
         if timeout_ms is not None:
             params["timeoutMs"] = timeout_ms
-        rpc_timeout = None if timeout_ms is None else max(self._default_timeout, (timeout_ms / 1000.0) + 5.0)
+        rpc_timeout = long_poll_timeout(self._default_timeout, timeout_ms)
         return ExecPaneResult.from_dict(await self.call("pane.exec", params, timeout=rpc_timeout))
 
     async def signal_pane(self, target: str, signal: str | int) -> bool:

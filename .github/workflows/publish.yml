@@ -42,7 +42,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$SDK" in
-            ts) name=@smithers/zmux ;;
+            ts)
+              name=@smithers/zmux
+              (cd sdk/ts && npm ci --ignore-scripts && npm run build)
+              ;;
             cli-npm)
               name=@smithers/zmux-cli
               (cd sdk/cli-npm && npm test)
@@ -64,6 +67,9 @@ jobs:
           archive="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/release")"
           tar -xOf "$RUNNER_TEMP/release/$archive" package/package.json > packed.json
           node -e 'const m = require("./packed.json"); if (m.private || !m.version || Object.values(m.dependencies || {}).some(d => /^(file|workspace|link):/.test(d))) process.exit(1)'
+          if [ "$SDK" = ts ]; then
+            node "$GITHUB_WORKSPACE/sdk/ts/scripts/check-package.mjs" "$RUNNER_TEMP/release/$archive"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package

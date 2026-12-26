@@ -9,7 +9,7 @@ Every `NativeSession` feeds raw PTY output simultaneously into its byte-level `S
 - **Structured screen snapshots (`session.screen`)**: returns cursor position, terminal modes, OSC metadata, clean plain text, optional per-cell attribute matrices, and optional `ansiRestore` sequences.
 - **Lossless TUI reattach (`replayMode: "vt"`)**: clients attaching to full-screen TUIs (`vim`, `htop`, `claude`) receive a compact synthesized ANSI restore sequence instead of replaying raw historical scrollback.
 - **OSC semantic tracking (`src/vt/osc.zig`)**: extracts OSC 0/2 window titles, OSC 7 working directories (`file://` URIs), OSC 52 clipboard updates, OSC 133 shell prompt/command boundaries, and OSC 7501/9/777 agent status transitions, emitting `pane_title_changed`, `pane_cwd_changed`, `pane_prompt_changed`, and `pane_status_changed` push notifications.
-- **Formatted capture (`session.capture`)**: supports `raw` (v0.4.0 default), `plain`, `ansi`, and `cells`.
+- **Formatted capture (`session.capture`)**: supports `raw` (v0.4.0 default), `plain`, `ansi`, and `cells`. For both screen snapshots and cell capture, visible rows use the current pane width. Scrollback rows keep their stored width, including empty rows. After a resize, read each row’s length instead of padding or clipping it to the new width.
 
 ## Zero-poll OS event reactor (`src/reactor/`)
 
