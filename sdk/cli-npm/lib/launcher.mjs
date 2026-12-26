@@ -206,12 +206,12 @@ async function fetchBuffer(url, fetchImpl) {
  * @returns {Promise<{ binaryPath: string, source: "env" | "path" | "cache" | "download", target?: string, cacheDir?: string }>}
  */
 export async function ensureBinary({
-  version = process.env.ZMUX_VERSION || PACKAGE_VERSION,
   binaryName = "zmux",
   repo = DEFAULT_REPO,
   baseUrl,
   cacheDir,
   env = process.env,
+  version = env?.ZMUX_VERSION || PACKAGE_VERSION,
   homeDir,
   platform = process.platform,
   arch = process.arch,
@@ -285,6 +285,7 @@ export async function ensureBinary({
   fs.mkdirSync(extractDir, { recursive: true });
 
   try {
+    const binaries = ["zmux", "zmuxd", "zmux-connect"];
     for (const asset of candidateArchives) {
       const expected = sums.get(asset);
       const tarballBuf = await fetchBuffer(`${resolvedBaseUrl}/${asset}`, fetchImpl);
@@ -301,9 +302,13 @@ export async function ensureBinary({
       execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
         stdio: "pipe",
       });
+      // Current bundles contain all three executables. Older releases need the split archives.
+      if (asset === unifiedAsset && binaries.every((name) => isExecutableFile(path.join(extractDir, name)))) {
+        break;
+      }
     }
 
-    const extractedBins = ["zmux", "zmuxd", "zmux-connect"].filter((name) =>
+    const extractedBins = binaries.filter((name) =>
       fs.existsSync(path.join(extractDir, name)),
     );
 

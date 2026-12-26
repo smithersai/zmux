@@ -1,6 +1,6 @@
 {
   "name": "@smithers/zmux",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Zero-dependency TypeScript SDK, xterm.js adapter, and authenticated WebSocket/HTTP/SSE bridge for zmux",
   "license": "MIT",
   "type": "module",

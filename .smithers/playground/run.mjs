@@ -16,7 +16,7 @@
 
 const MAX_REQUEST_BYTES = 16 * 1024
 const MAX_JSON_DEPTH = 32
-const PROTOCOL_VERSION = "0.5.1"
+const PROTOCOL_VERSION = "0.5.2"
 
 const KNOWN_METHODS = new Set([
   "daemon.ping",
