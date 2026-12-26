@@ -92,6 +92,14 @@ export function isOriginAllowed(origin: string | undefined, allowOrigins?: strin
   }
 }
 
+function parseRequestUrl(req: http.IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  } catch {
+    return null;
+  }
+}
+
 function extractBearerHeader(req: http.IncomingMessage): string | null {
   const auth = req.headers.authorization;
   if (typeof auth !== "string") return null;
@@ -312,7 +320,11 @@ export class ZmuxBridge {
       return;
     }
 
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const url = parseRequestUrl(req);
+    if (url === null) {
+      writeJson(res, 400, { error: "Invalid request URL" }, origin);
+      return;
+    }
     const method = req.method ?? "GET";
 
     if (method === "OPTIONS") {
@@ -519,6 +531,11 @@ export class ZmuxBridge {
       return;
     }
 
+    let disconnected = false;
+    req.once("close", () => {
+      disconnected = true;
+    });
+
     let client: ZmuxClient;
     try {
       client = await ZmuxClient.connect({
@@ -544,6 +561,11 @@ export class ZmuxBridge {
         writeJson(res, 400, { error: (err as Error).message }, origin);
         return;
       }
+    }
+
+    if (disconnected) {
+      client.close();
+      return;
     }
 
     const headers: Record<string, string> = {
@@ -600,13 +622,21 @@ export class ZmuxBridge {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
+    // The HTTP server drops its own handler on upgrade. Without one here, a peer
+    // that resets before the bridge replies would crash the process.
+    socket.on("error", () => socket.destroy());
+
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     if (!isOriginAllowed(origin, this.allowOrigins)) {
       writeUpgradeError(socket, 403, "Forbidden", "Origin not allowed");
       return;
     }
 
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const url = parseRequestUrl(req);
+    if (url === null) {
+      writeUpgradeError(socket, 400, "Bad Request", "Invalid request URL");
+      return;
+    }
     if (url.pathname !== "/ws") {
       writeUpgradeError(socket, 404, "Not Found", "WebSocket endpoint is /ws");
       return;
@@ -643,6 +673,11 @@ export class ZmuxBridge {
       });
     } catch (err) {
       writeUpgradeError(socket, 502, "Bad Gateway", `Failed connecting to zmuxd: ${(err as Error).message}`);
+      return;
+    }
+
+    if (socket.destroyed) {
+      unixSocket.destroy();
       return;
     }
 

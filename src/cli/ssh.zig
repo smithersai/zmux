@@ -269,31 +269,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
     const tag = nonce & 0xffff_ffff;
     const priv_dir = try std.fmt.allocPrint(allocator, "/tmp/zmux-ssh-{d}-{x}", .{ sys.getpid(), tag });
     defer allocator.free(priv_dir);
+    const local_sock = try std.fmt.allocPrint(allocator, "{s}/f.sock", .{priv_dir});
+    defer allocator.free(local_sock);
+
+    var tunnel: Tunnel = .idle;
+    armSignalCleanup(.{ .tunnel = &tunnel, .socket = local_sock, .dir = priv_dir });
+    defer connect_terminal.setExitCleanup(null);
+
     const dir_fd = try sys.ensurePrivateDir(priv_dir);
     sys.close(dir_fd);
     defer _ = sys.rmdir(priv_dir) catch |err| help.printDiagnostic(io, "cleanup rmdir: {s}", .{@errorName(err)});
-
-    const local_sock = try std.fmt.allocPrint(allocator, "{s}/f.sock", .{priv_dir});
-    defer allocator.free(local_sock);
+    defer unlinkSocket(local_sock) catch |err| help.printDiagnostic(io, "cleanup unlink: {s}", .{@errorName(err)});
     assert(local_sock.len <= sys.max_unix_path_len);
 
     var state: ReconnectState = .{ .target = session };
     defer state.deinit(allocator);
+    defer connect_terminal.restoreHostModes();
 
     while (true) {
-        _ = sys.unlinkAt(sys.cwd_fd, local_sock) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-        const tunnel_pid = try spawnSshTunnel(allocator, io, .{
+        try unlinkSocket(local_sock);
+        try tunnel.start(allocator, io, .{
             .host = host,
             .local_socket = local_sock,
             .remote_socket = remote_socket,
             .extra_opts = parsed.sshOptions(),
         });
-        defer stopChild(tunnel_pid);
+        defer tunnel.stop();
 
-        const ready = waitForTunnelSocket(io, local_sock, tunnel_pid, 8_000) catch false;
+        const ready = waitForTunnelSocket(io, local_sock, &tunnel, 8_000) catch false;
         const outcome: connect_events.RunOutcome = if (ready) blk: {
             var res = attach.attachSession(allocator, io, state.buildAttachOptions(local_sock, parsed)) catch |err| {
                 if (err == error.OutOfMemory) return err;
@@ -305,6 +308,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
         } else .connection_lost;
 
         if (!state.shouldRetry(outcome)) {
+            connect_terminal.restoreHostModes();
             if (outcome == .detached) try help.stderrWrite(io, "[detached]\n");
             if (outcome == .connection_lost) return help.diagnostic(io, "ssh connection lost", .{});
             return;
@@ -317,6 +321,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, parsed: args_mod.ParsedArgs
         );
         try io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
     }
+}
+
+/// What `run` would leave behind when a signal ends the process.
+const SignalCleanup = struct { tunnel: *Tunnel, socket: []const u8, dir: []const u8 };
+
+/// Valid while `cleanUpOnSignal` is the exit cleanup.
+var g_signal_cleanup: SignalCleanup = undefined;
+
+fn armSignalCleanup(cleanup: SignalCleanup) void {
+    g_signal_cleanup = cleanup;
+    connect_terminal.setExitCleanup(&cleanUpOnSignal);
+}
+
+/// Signal context: system calls only, no allocation or logging.
+fn cleanUpOnSignal() void {
+    g_signal_cleanup.tunnel.stop();
+    // Best effort: the process is ending and cannot report a failure.
+    unlinkSocket(g_signal_cleanup.socket) catch {};
+    sys.rmdir(g_signal_cleanup.dir) catch {};
+}
+
+/// Remove the forwarded socket, which `ssh` leaves behind when it exits.
+fn unlinkSocket(path: []const u8) !void {
+    _ = sys.unlinkAt(sys.cwd_fd, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 fn spawnSshTunnel(allocator: std.mem.Allocator, io: std.Io, cfg: SshArgsConfig) !posix.pid_t {
@@ -358,11 +389,51 @@ fn spawnSshTunnel(allocator: std.mem.Allocator, io: std.Io, cfg: SshArgsConfig) 
     return pid;
 }
 
-fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, child_pid: posix.pid_t, timeout_ms: i64) !bool {
+/// The running `ssh` child. Once reaped, its process ID may belong to another
+/// process, so `reaped` stops any later signal or wait.
+const Tunnel = struct {
+    pid: posix.pid_t,
+    reaped: bool = false,
+
+    /// No `ssh` is running.
+    const idle: Tunnel = .{ .pid = 0, .reaped = true };
+
+    fn start(self: *Tunnel, allocator: std.mem.Allocator, io: std.Io, cfg: SshArgsConfig) !void {
+        assert(self.reaped);
+        // A signal between the fork and this assignment would orphan the child.
+        const previous = connect_terminal.blockSignals();
+        defer connect_terminal.unblockSignals(previous);
+        self.* = .{ .pid = try spawnSshTunnel(allocator, io, cfg) };
+    }
+
+    fn exited(self: *Tunnel) bool {
+        if (self.reaped) return true;
+        assert(self.pid > 0);
+        var status: c_int = 0;
+        const rc = c.waitpid(self.pid, &status, posix.W.NOHANG);
+        // ECHILD: an inherited ignored SIGCHLD lets the kernel reap the child.
+        self.reaped = rc == self.pid or (rc < 0 and posix.errno(rc) == .CHILD);
+        return self.reaped;
+    }
+
+    fn stop(self: *Tunnel) void {
+        if (self.exited()) return;
+        _ = sys.kill(self.pid, .TERM);
+        for (0..20) |_| {
+            if (self.exited()) return;
+            sys.sleepMs(25);
+        }
+        _ = sys.kill(self.pid, .KILL);
+        var status: c_int = 0;
+        _ = c.waitpid(self.pid, &status, 0);
+        self.reaped = true;
+    }
+};
+
+fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, tunnel: *Tunnel, timeout_ms: i64) !bool {
     const deadline = sys.monotonicMs() + timeout_ms;
     while (sys.monotonicMs() < deadline) {
-        var status: c_int = 0;
-        if (c.waitpid(child_pid, &status, posix.W.NOHANG) == child_pid) return false;
+        if (tunnel.exited()) return false;
         if (sys.connectUnixDeadline(local_sock, sys.monotonicMs() + 300)) |fd| {
             sys.close(fd);
             return true;
@@ -373,17 +444,83 @@ fn waitForTunnelSocket(io: std.Io, local_sock: []const u8, child_pid: posix.pid_
     return false;
 }
 
-fn stopChild(pid: posix.pid_t) void {
-    assert(pid > 0);
-    _ = sys.kill(pid, .TERM);
-    var status: c_int = 0;
-    var waited: usize = 0;
-    while (waited < 20) : (waited += 1) {
-        if (c.waitpid(pid, &status, posix.W.NOHANG) == pid) return;
-        sys.sleepMs(25);
+test "a socket left behind by ssh does not block removal of its directory" {
+    var buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "/tmp/zmux-ssh-test-{d}", .{sys.getpid()});
+    sys.close(try sys.ensurePrivateDir(dir));
+    var sock_buf: [80]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sock_buf, "{s}/f.sock", .{dir});
+    const listener = try sys.unixStreamSocket();
+    const address = try sys.UnixAddress.init(sock);
+    try sys.bind(listener, &address);
+    sys.close(listener);
+    try unlinkSocket(sock);
+    try unlinkSocket(sock);
+    _ = try sys.rmdir(dir);
+}
+
+/// Stand in for `run` with a stub `ssh` until a signal arrives.
+fn holdTunnel(alive: posix.fd_t, dir: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/f.sock\x00", .{dir});
+    const sock = path[0 .. path.len - 1 :0];
+    var tunnel: Tunnel = .idle;
+    armSignalCleanup(.{ .tunnel = &tunnel, .socket = sock, .dir = dir });
+    sys.close(try sys.ensurePrivateDir(dir));
+    sys.close(try sys.openZ(sock, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600));
+    tunnel = .{ .pid = try sys.fork() };
+    if (tunnel.pid == 0) {
+        sys.resetChildSignals();
+    } else {
+        _ = try sys.write(alive, "r");
+        sys.close(alive);
     }
-    _ = sys.kill(pid, .KILL);
-    _ = c.waitpid(pid, &status, 0);
+    sys.sleepMs(8_000);
+}
+
+test "a terminating signal stops the tunnel and removes its directory" {
+    var buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "/tmp/zmux-ssh-signal-{d}", .{sys.getpid()});
+    const ends = try sys.pipe();
+    defer sys.close(ends[0]);
+    const pid = try sys.fork();
+    if (pid == 0) {
+        holdTunnel(ends[1], dir) catch c._exit(1);
+        c._exit(0);
+    }
+    sys.close(ends[1]);
+    const deadline = sys.monotonicMs() + 4_000;
+    var byte: [1]u8 = undefined;
+    try connect_terminal.waitWritableOrReadable(ends[0], posix.POLL.IN, deadline);
+    try std.testing.expectEqual(@as(isize, 1), c.read(ends[0], &byte, 1));
+    try std.testing.expect(sys.kill(pid, .TERM));
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(@as(c_int, @intCast(@backingInt(posix.SIG.TERM))), status & 0x7f);
+    // Only the stub still held the write end, so the pipe closes with it.
+    try connect_terminal.waitWritableOrReadable(ends[0], posix.POLL.IN, deadline);
+    try std.testing.expectEqual(@as(isize, 0), c.read(ends[0], &byte, 1));
+    try std.testing.expectError(error.FileNotFound, sys.rmdir(dir));
+}
+
+test "a tunnel that exits early is reaped once and never signalled again" {
+    const pid = try sys.fork();
+    if (pid == 0) c._exit(255);
+    var tunnel: Tunnel = .{ .pid = pid };
+    defer tunnel.stop();
+    try std.testing.expect(!try waitForTunnelSocket(std.testing.io, "/nonexistent/zmux.sock", &tunnel, 5_000));
+    try std.testing.expect(tunnel.reaped);
+
+    // Stand in for an unrelated process that received the recycled ID.
+    const other = try sys.fork();
+    if (other == 0) while (true) sys.sleepMs(1_000);
+    var bystander: Tunnel = .{ .pid = other };
+    defer bystander.stop();
+    tunnel.pid = other;
+    tunnel.stop();
+    try std.testing.expect(!bystander.exited());
+    bystander.stop();
+    try std.testing.expect(bystander.reaped);
 }
 
 test "validateHost rejects option injection, whitespace, control bytes, and empty input" {

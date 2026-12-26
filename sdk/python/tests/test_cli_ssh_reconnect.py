@@ -178,6 +178,22 @@ class SshReconnectTests(LiveDaemonBase):
         self.wait_until("expected output", lambda: len(self.stdout) >= len(expected))
         self.assertEqual(self.stdout.decode(), expected)
 
+    def test_piped_attach_waits_for_quiet_after_the_last_output(self) -> None:
+        pane = self.create_pane("stream")
+        proc = self.attach_over_ssh("stream")
+        self.expect_stdout("ready\n")
+        proc.stdin.write(b"start\n")
+        proc.stdin.close()
+        expected = "ready\nstart\n"
+        self.expect_stdout(expected)
+        # Stay active past the two-second grace period without any two-second gap.
+        for chunk in ("first\n", "second\n", "last\n"):
+            time.sleep(0.8)
+            self.print_in_pane(pane, chunk)
+            expected += chunk
+        self.assertEqual(proc.wait(timeout=WAIT_SECONDS), 0, bytes(self.stderr))
+        self.assertEqual(self.stdout.decode(), expected)
+
     def test_outage_output_is_shown_exactly_once_and_typing_works_again(self) -> None:
         pane_id = self.create_pane("work")
         proc = self.attach_over_ssh("work")

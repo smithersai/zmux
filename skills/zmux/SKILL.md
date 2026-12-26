@@ -160,17 +160,17 @@ When using `zmux` via a shell tool (pure Skill mode), pass `--json` on any verb 
 | `zmux run <id> [--] <cmd...>` | `--timeout-ms N` (default `30000`), `--json` | Alias `zmux exec`. Execute a shell command inside a live shell pane, print output to stdout, exit 1 on timeout or non-zero status |
 | `zmux screen <id>` | `--format plain\|ansi\|cells\|json`, `--scrollback N` | Read rendered VT screen state (`plain` default). Falls back to `session.capture` on v0.4.0 daemons |
 | `zmux wait <id>` | `--pattern STR`, `--exit`, `--idle-ms N`, `--command-done`, `--timeout-ms N` (default `30000`), `--json` | Block server-side with zero polling until any condition matches. Prints matched reason and exits 1 on timeout |
-| `zmux send <id> [text]` | `--enter`, `--key KEY`, `--stdin` | Send UTF-8 text, a named key, or up to 4 MiB of raw bytes from stdin (`--stdin`) |
+| `zmux send <id> [text]` | `--enter`, `--key KEY`, `--stdin` | Send UTF-8 text, a named key, or up to 4 MiB of raw bytes from stdin (`--stdin`, exits 1 if more input remains) |
 | `zmux capture <id>` | `--lines N` / `-n N` (default `200`), `--follow` / `-f`, `--json` | Alias `zmux tail`. Dump recent scrollback lines or follow live output read-only without affecting pane size |
 | `zmux signal <id> <SIG>` | Signal: `INT`, `TERM`, `KILL`, `HUP`, `STOP`, `CONT`, `WINCH`, `USR1`, `USR2` | Send a POSIX signal to the pane's foreground process group |
 | `zmux split <id>` | `-h` (horizontal), `-v` (vertical, default), `--command CMD` | Split an existing pane and return the new `paneId` |
 | `zmux close <id>` | `--json` | Close one pane (falls back to `session.terminate` on v0.4.0 daemons) |
 | `zmux kill <id>` | `--json` | Terminate a session (`SIGHUP`+`SIGCONT` -> `SIGTERM` after 100 ms -> `SIGKILL`) |
 | `zmux rename <id> <name>` | `--json` | Rename a session |
-| `zmux record <id> <action>` | `<action>`: `start\|stop\|export\|status`, `--out FILE` | Manage asciicast v2 `.cast` recording for a pane (`start --out session.cast`, `status`, `stop`) |
+| `zmux record <id> <action>` | `<action>`: `start\|stop\|status`, `--out FILE` | Manage asciicast v2 `.cast` recording for a pane (`start --out session.cast`, `status`, `stop`). The CLI also parses `export`, but the daemon rejects it |
 | `zmux events` | `--panes a,b` (default `*`) | Subscribe via `events.subscribe` and stream live NDJSON notifications (`pane_output`, OSC changes, exits) |
-| `zmux [attach] <name>` | `--no-create`, `--command CMD`, `--detach-key KEY` (default `ctrl-\`), `--readonly`, `--replay raw\|vt` | Interactive attach (`--replay vt` restores full-screen TUI state losslessly) |
-| `zmux ssh <host> [name]` | `--remote-socket PATH`, `--ssh-opt OPT` (up to 16), `--detach-key KEY`, `--readonly` | Forward a remote `zmuxd` UNIX socket over SSH with automatic reconnect (up to 8 attempts, backoff 250 ms to 8000 ms) and `resumeFromOffset` recovery |
+| `zmux [attach] <name>` | `--no-create`, `--command CMD`, `--detach-key KEY` (default `ctrl-\`), `--readonly`, `--replay raw\|vt` | Interactive attach (`--replay vt` restores full-screen TUI state losslessly). With piped stdin, it sends the input and exits once the pane has been quiet for 2 seconds. `--readonly` ignores piped stdin and follows until the session ends |
+| `zmux ssh <host> [name]` | `--remote-socket PATH`, `--ssh-opt OPT` (up to 16), `--detach-key KEY`, `--readonly` | Forward a remote `zmuxd` UNIX socket over SSH with automatic reconnect (up to 8 attempts, backoff 250 ms to 8000 ms) and `resumeFromOffset` recovery. Requires a running remote `zmuxd` and never starts one. The default remote socket is `/tmp/zmux-remote.sock` |
 | `zmux mcp` | `--socket PATH`, `--no-spawn` | Start the built-in stdio MCP server |
 | `zmux doctor` | `--socket PATH`, `--json` | Inspect CLI version, socket path length, parent dir mode and ownership, `zmuxd` binary discovery, and live `daemon.ping` telemetry without spawning a daemon |
 | `zmux daemon [args...]` | Forwarded to `zmuxd`: `--socket PATH`, `--idle-seconds SECONDS`, `--log-level error\|warn\|info\|debug` | Exec sibling `zmuxd` directly |

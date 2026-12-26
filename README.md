@@ -273,6 +273,8 @@ Attach to a remote host's `zmuxd` socket with automatic tunnel reconnect and gap
 zmux ssh devbox work
 ```
 
+`zmux ssh` attaches to a `zmuxd` that is already running on the remote host. It never starts one. It forwards to `/tmp/zmux-remote.sock` by default, so start the remote daemon with `zmuxd --socket /tmp/zmux-remote.sock`, or pass `--remote-socket PATH` to use another socket.
+
 ### TypeScript, Python, Web, and C99 SDKs
 
 ```ts

@@ -14,6 +14,7 @@ from ._transport import (
     build_attach_params,
     build_create_params,
     build_send_params,
+    long_poll_timeout,
     match_pattern,
     spawn_daemon_detached,
     verify_peer_euid,
@@ -1112,7 +1113,7 @@ class AsyncZmuxClient:
             params["promptState"] = prompt_state
         if timeout_ms is not None:
             params["timeoutMs"] = timeout_ms
-        rpc_timeout = None if timeout_ms is None else max(self._default_timeout, (timeout_ms / 1000.0) + 5.0)
+        rpc_timeout = long_poll_timeout(self._default_timeout, timeout_ms)
         return WaitResult.from_dict(await self.call("pane.wait", params, timeout=rpc_timeout))
 
     async def exec_pane(
@@ -1125,7 +1126,7 @@ class AsyncZmuxClient:
         params: dict[str, Any] = {"paneId": target, "command": command}
         if timeout_ms is not None:
             params["timeoutMs"] = timeout_ms
-        rpc_timeout = None if timeout_ms is None else max(self._default_timeout, (timeout_ms / 1000.0) + 5.0)
+        rpc_timeout = long_poll_timeout(self._default_timeout, timeout_ms)
         return ExecPaneResult.from_dict(await self.call("pane.exec", params, timeout=rpc_timeout))
 
     async def signal_pane(self, target: str, signal: str | int) -> bool:

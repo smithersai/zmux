@@ -78,23 +78,38 @@ fn writeAnsiRestoreWithScrollback(
     w: *std.Io.Writer,
     max_scrollback_tail: usize,
 ) !void {
-    // Baseline reset, hide cursor and disable autowrap/origin/insert while painting.
-    try w.writeAll("\x1b[0m\x1b[?25l\x1b[?6l\x1b[?7l\x1b[4l\x1b[20l");
+    // Baseline reset: leave the alt screen, drop scroll margins, hide cursor and
+    // disable autowrap/origin/insert while painting.
+    try w.writeAll("\x1b[?1049l\x1b[0m\x1b[?25l\x1b[?6l\x1b[r\x1b[?7l\x1b[4l\x1b[20l");
     try writeOscRestore(term, w);
     try writePrePaintModes(term, w);
 
+    var cur_style = Style.default;
+    try writeGrid(w, &term.primary, max_scrollback_tail, &cur_style);
     if (term.isAltScreen()) {
-        try w.writeAll("\x1b[?1049h\x1b[2J\x1b[H");
-    } else {
-        try w.writeAll("\x1b[2J\x1b[H");
+        // `?1049h` saves the cursor that the application's own `?1049l` goes
+        // back to, so put the primary cursor in place first.
+        const saved = term.cur.saved_primary;
+        try writeStyleDelta(w, cur_style, saved.style);
+        if (saved.autowrap) try w.writeAll("\x1b[?7h");
+        const row = @min(saved.row, term.rows() - 1);
+        const col = @min(saved.col, term.cols() - 1);
+        try w.print("\x1b[{d};{d}H\x1b[?1049h\x1b[0m\x1b[?7l", .{ row + 1, col + 1 });
+        cur_style = Style.default;
+        try writeGrid(w, &term.alt, 0, &cur_style);
     }
 
-    const g = term.activeGrid();
-    const sb_take = if (term.isAltScreen()) 0 else @min(max_scrollback_tail, g.scrollbackCount());
+    try writePostPaintState(term, w, &cur_style);
+}
+
+/// Clear the client's current screen and paint up to `max_scrollback_tail`
+/// history lines followed by every row of `g`.
+fn writeGrid(w: *std.Io.Writer, g: *const Grid, max_scrollback_tail: usize, cur_style: *Style) !void {
+    try w.writeAll("\x1b[2J\x1b[H");
+    const sb_take = @min(max_scrollback_tail, g.scrollbackCount());
     const total = sb_take + g.rows;
     assert(total >= g.rows);
 
-    var cur_style = Style.default;
     for (0..total) |idx| {
         if (idx > 0) {
             if (!cur_style.bg.eql(.default)) {
@@ -103,10 +118,8 @@ fn writeAnsiRestoreWithScrollback(
             }
             try w.writeAll("\r\n");
         }
-        try writeStyledRow(w, lineAt(g, sb_take, idx), g.cols, &cur_style);
+        try writeStyledRow(w, lineAt(g, sb_take, idx), g.cols, cur_style);
     }
-
-    try writePostPaintState(term, w, &cur_style);
 }
 
 /// Stream a valid JSON snapshot of the terminal state to `writer`.
@@ -524,4 +537,54 @@ test "renderAnsiRestore and renderPlainText report OutOfMemory cleanly on alloca
             alloc.free(plain);
         }
     }.run, .{&term});
+}
+
+fn expectSameRestore(src: *const Terminal, dst: *Terminal) !void {
+    const restore = try renderAnsiRestore(src, std.testing.allocator);
+    defer std.testing.allocator.free(restore);
+    dst.feed(restore);
+    try std.testing.expectEqual(src.isAltScreen(), dst.isAltScreen());
+    try std.testing.expectEqual(src.cursor().row, dst.cursor().row);
+    try std.testing.expectEqual(src.cursor().col, dst.cursor().col);
+    try std.testing.expectEqual(src.activeGrid().scroll_top, dst.activeGrid().scroll_top);
+    try std.testing.expectEqual(src.activeGrid().scroll_bottom, dst.activeGrid().scroll_bottom);
+    for ([_][2]*const Grid{ .{ &src.primary, &dst.primary }, .{ &src.alt, &dst.alt } }, 0..) |pair, idx| {
+        // The alt screen is only part of the restore while it is showing.
+        if (idx == 1 and !src.isAltScreen()) continue;
+        for (pair[0].cells, pair[1].cells) |a, b| try std.testing.expect(a.eql(b));
+    }
+}
+
+test "renderAnsiRestore on the alt screen keeps the primary screen behind it" {
+    var src = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = 10 });
+    defer src.deinit();
+    src.feed("old\r\n\x1b[31mred\x1b[0m\r\nmid\r\n$ vim\x1b[?1049h\x1b[44mTUI\x1b[2;2H");
+
+    var dst = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = 10 });
+    defer dst.deinit();
+    try expectSameRestore(&src, &dst);
+    try std.testing.expectEqual(@as(usize, 1), dst.primary.scrollbackCount());
+
+    // Both sides now leave the alt screen and run off the right margin.
+    for ([_]*Terminal{ &src, &dst }) |term| {
+        term.feed("\x1b[0m\x1b[?1049l foo.zig!");
+        try std.testing.expect(term.modes.autowrap);
+        const txt = try renderPlainText(term, std.testing.allocator, .{});
+        defer std.testing.allocator.free(txt);
+        try std.testing.expectEqualStrings("mid\n$ vim foo.\nzig!", txt);
+    }
+}
+
+test "renderAnsiRestore replaces stale margins and alt screen of a reused client" {
+    var src = try Terminal.init(std.testing.allocator, .{ .rows = 4, .cols = 8 });
+    defer src.deinit();
+    src.feed("one\r\ntwo\r\nthree\r\nfour\x1b[2;3H");
+
+    var dst = try Terminal.init(std.testing.allocator, .{ .rows = 4, .cols = 8 });
+    defer dst.deinit();
+    // Left over from a full-screen program shown on the same terminal before.
+    dst.feed("\x1b[?1049h\x1b[2;3r\x1b[?6hstale");
+    try expectSameRestore(&src, &dst);
+    dst.feed("\x1b[2;3r");
+    try expectSameRestore(&src, &dst);
 }

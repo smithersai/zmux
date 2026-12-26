@@ -17,6 +17,9 @@ from typing import Any
 from .errors import ZmuxConnectionError
 from .socket_path import is_default_managed
 
+# Timeout zmuxd applies to `pane.wait` and `pane.exec` when `timeoutMs` is omitted.
+SERVER_WAIT_DEFAULT_MS = 30_000
+
 PatternLike = str | bytes | re.Pattern[str] | re.Pattern[bytes]
 
 
@@ -248,6 +251,12 @@ def build_attach_params(
     if replay_mode is not None:
         params["replayMode"] = replay_mode
     return params
+
+
+def long_poll_timeout(default_timeout: float, timeout_ms: int | None) -> float:
+    """Seconds to await `pane.wait` or `pane.exec`, longer than zmuxd's own timeout."""
+    server_ms = SERVER_WAIT_DEFAULT_MS if timeout_ms is None else timeout_ms
+    return max(default_timeout, (server_ms / 1000.0) + 5.0)
 
 
 def match_pattern(buffer: bytes, pattern: PatternLike) -> tuple[str, int] | None:
