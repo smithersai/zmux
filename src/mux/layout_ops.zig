@@ -252,6 +252,63 @@ test "setSplitRatio, zoomPane, closePane, and closeWindow preserve mux invariant
     try std.testing.expectEqual(@as(usize, 0), manager.sessionCount());
 }
 
+test "setSplitRatio changes only the innermost parent or the split named by id" {
+    const allocator = std.testing.allocator;
+    const cat = mux.test_support.cat_opts;
+    var manager = Manager.init(allocator, std.testing.io, null);
+    defer manager.deinit();
+
+    // Layout: outer(p1, inner(p2, p3)).
+    var p1 = try manager.createSessionPane(cat);
+    defer p1.deinit();
+    var p2 = try manager.splitPane(p1.pane_id, .vertical, cat);
+    defer p2.deinit();
+    var p3 = try manager.splitPane(p2.pane_id, .horizontal, cat);
+    defer p3.deinit();
+    const outer = &manager.sessions.items[0].windows.items[0].layout.split;
+    const inner = &outer.second.split;
+
+    try manager.setSplitRatio(p3.pane_id, null, 0.25, null);
+    try std.testing.expectEqual(@as(f32, 0.5), outer.ratio);
+    try std.testing.expectEqual(@as(f32, 0.25), inner.ratio);
+    try manager.setSplitRatio(p1.pane_id, null, 0.75, null);
+    try std.testing.expectEqual(@as(f32, 0.75), outer.ratio);
+    try std.testing.expectEqual(@as(f32, 0.25), inner.ratio);
+
+    // An explicit split id wins over the pane's own parent.
+    try manager.setSplitRatio(p1.pane_id, inner.id, 0.4, null);
+    try manager.setSplitRatio(null, outer.id, 0.6, null);
+    try std.testing.expectEqual(@as(f32, 0.6), outer.ratio);
+    try std.testing.expectEqual(@as(f32, 0.4), inner.ratio);
+    try std.testing.expectError(error.SplitNotFound, manager.setSplitRatio(null, "split-missing", 0.5, null));
+    try std.testing.expectError(error.SplitNotFound, manager.setSplitRatio(p1.pane_id, "split-missing", 0.5, null));
+}
+
+test "closeWindow of the first active window activates a survivor and detaches its clients" {
+    const allocator = std.testing.allocator;
+    const cat = mux.test_support.cat_opts;
+    var manager = Manager.init(allocator, std.testing.io, null);
+    defer manager.deinit();
+
+    var w1 = try manager.createSessionPane(cat);
+    defer w1.deinit();
+    var w2 = try manager.newWindow(w1.session_id, cat);
+    defer w2.deinit();
+    try manager.selectWindow(w1.window_id);
+    var client = try manager.attachClient(w1.pane_id, 24, 80);
+    defer client.deinit(allocator);
+
+    try manager.closeWindow(w1.window_id);
+    try manager.checkInvariants(allocator);
+    try std.testing.expectEqualStrings(w2.window_id, manager.sessions.items[0].active_window_id);
+
+    const detached = try manager.takeDetachedClients(allocator);
+    defer mux.freeDetachedClients(allocator, detached);
+    try std.testing.expectEqual(@as(usize, 1), detached.len);
+    try std.testing.expectEqualStrings(client.id, detached[0].client_id);
+    try std.testing.expectEqual(types.DetachReason.pane_removed, detached[0].reason);
+}
+
 test "read-only observers and multi-client resize policies control PTY geometry" {
     const allocator = std.testing.allocator;
     var manager = Manager.init(allocator, std.testing.io, null);

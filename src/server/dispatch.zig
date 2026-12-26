@@ -46,13 +46,15 @@ pub fn dispatch(self: *Server, connection: *ClientConnection, req: *const protoc
     }
 
     if (std.mem.eql(u8, req.method, "daemon.shutdown")) {
-        try self.replyOk(connection, req);
+        // Unlink the socket before the reply: a client that connects after
+        // seeing it must spawn a new daemon, not reach this one. From here
+        // the server is unreachable, so it stops even if the reply fails.
+        self.unpublish();
         // Stop new work right after the reply. The accept thread runs
         // the shutdown sequence; doing it here would make this worker
         // wait for itself.
-        self.running.store(false, .seq_cst);
-        assert(self.shouldStop());
-        return;
+        defer self.running.store(false, .seq_cst);
+        return self.replyOk(connection, req);
     }
 
     if (std.mem.eql(u8, req.method, "session.create")) return self.createSession(connection, req);

@@ -22,6 +22,8 @@ export const PACKAGE_VERSION = JSON.parse(
 ).version;
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+/** Set for a script found on PATH, which may be another copy of this launcher. */
+const LAUNCHER_ACTIVE_ENV = "ZMUX_LAUNCHER_ACTIVE";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 /**
@@ -132,15 +134,30 @@ function safeRealpath(filePath) {
   }
 }
 
+/** True for a `#!` script, which may be an npm, pnpm, or npx launcher shim. */
+function isScript(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const magic = Buffer.alloc(2);
+    return fs.readSync(fd, magic, 0, 2, 0) === 2 && magic.toString() === "#!";
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 /**
- * Search PATH for an executable binary while skipping any paths in `selfRealPaths`.
+ * Search PATH for an executable binary while skipping any paths in
+ * `selfRealPaths` and, with `nativeOnly`, every script.
  * @param {string} [binaryName]
- * @param {{ env?: NodeJS.ProcessEnv, selfRealPaths?: string[] }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, selfRealPaths?: string[], nativeOnly?: boolean }} [options]
  * @returns {string | null}
  */
 export function findOnPath(
   binaryName = "zmux",
-  { env = process.env, selfRealPaths = [] } = {},
+  { env = process.env, selfRealPaths = [], nativeOnly = false } = {},
 ) {
   const rawPath = env?.PATH ?? "";
   if (!rawPath) return null;
@@ -152,6 +169,7 @@ export function findOnPath(
     if (!isExecutableFile(candidate)) continue;
     const real = safeRealpath(candidate);
     if (excluded.has(real)) continue;
+    if (nativeOnly && isScript(real)) continue;
     return candidate;
   }
   return null;
@@ -228,7 +246,11 @@ export async function ensureBinary({
   }
 
   if (!skipPathLookup) {
-    const onPath = findOnPath(binaryName, { env, selfRealPaths });
+    const onPath = findOnPath(binaryName, {
+      env,
+      selfRealPaths,
+      nativeOnly: Boolean(env?.[LAUNCHER_ACTIVE_ENV]),
+    });
     if (onPath) {
       return { binaryPath: onPath, source: "path" };
     }
@@ -313,7 +335,10 @@ export async function ensureBinary({
       );
     }
 
-    for (const name of extractedBins) {
+    // A cache hit checks only `binaryName`, so it goes in last: an
+    // interrupted install is then downloaded again, not reused.
+    const siblings = extractedBins.filter((name) => name !== binaryName);
+    for (const name of [...siblings, binaryName]) {
       installFileAtomic(path.join(extractDir, name), resolvedCacheDir, name);
     }
 
@@ -396,8 +421,13 @@ export function spawnBinary(
 export async function runCli(argv = process.argv.slice(2), options = {}) {
   const { stdio = "inherit", ...ensureOpts } = options;
   const resolved = await ensureBinary(ensureOpts);
+  const env = { ...(ensureOpts.env ?? process.env) };
+  delete env[LAUNCHER_ACTIVE_ENV];
+  if (resolved.source === "path" && isScript(resolved.binaryPath)) {
+    env[LAUNCHER_ACTIVE_ENV] = "1";
+  }
   const result = await spawnBinary(resolved.binaryPath, argv, {
-    env: ensureOpts.env ?? process.env,
+    env,
     stdio,
   });
   return result.exitCode;

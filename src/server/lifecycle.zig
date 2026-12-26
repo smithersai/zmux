@@ -102,6 +102,9 @@ pub fn shutdown(self: *Server) void {
 /// one critical section, then close them. A worker that registers later
 /// sees `stopping` under the same mutex and closes itself.
 pub fn beginStop(self: *Server) void {
+    // Before any teardown wait, so new clients do not queue on a listener
+    // that will never serve them.
+    self.unpublish();
     self.mutex.lockUncancelable(self.io);
     self.running.store(false, .seq_cst);
     self.stopping = true;
@@ -317,6 +320,9 @@ pub const LateRegistration = struct {
                 const reply = try readLineTimeout(allocator, admin, 3000);
                 defer allocator.free(reply);
                 try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":true") != null);
+                // Once the reply is out, the next client must find no socket
+                // (and spawn a daemon) instead of a server that is stopping.
+                try std.testing.expectError(error.FileNotFound, sys.connectUnix(socket_path));
             },
             .idle => sleepMs(2100),
         }
@@ -326,6 +332,8 @@ pub const LateRegistration = struct {
         sleepMs(700);
         try std.testing.expect(!runner.done.load(.seq_cst));
         try std.testing.expect(!server.running.load(.seq_cst));
+        // Whatever stopped it, a server in teardown is not connectable.
+        try std.testing.expectError(error.FileNotFound, sys.connectUnix(socket_path));
 
         released.store(true, .seq_cst);
         try std.testing.expect(waitForFlag(&runner.done, 1000));
