@@ -1,0 +1,130 @@
+{
+ "kernel": "6.18.44-fc-v5705",
+ "cpus": 4,
+ "survival": {
+  "original": {
+   "daemon_kills": 10,
+   "panes": 40,
+   "finished": 0,
+   "exit_code_ok": 0,
+   "byte_exact": 0
+  },
+  "escrow": {
+   "daemon_kills": 100,
+   "panes": 40,
+   "finished": 40,
+   "exit_code_ok": 40,
+   "byte_exact": 40
+  },
+  "keep": {
+   "daemon_kills": 100,
+   "panes": 40,
+   "finished": 40,
+   "exit_code_ok": 40,
+   "byte_exact": 40
+  }
+ },
+ "outage": {
+  "original": {
+   "daemon_down_s": 5,
+   "work_units": 470,
+   "job_ran_s": 1.0,
+   "longest_stall_ms": 2.5
+  },
+  "escrow": {
+   "daemon_down_s": 5,
+   "work_units": 1470,
+   "job_ran_s": 8.0,
+   "longest_stall_ms": 4827.9
+  },
+  "keep": {
+   "daemon_down_s": 5,
+   "work_units": 3703,
+   "job_ran_s": 8.0,
+   "longest_stall_ms": 3.9
+  }
+ },
+ "thresholds": {
+  "panes_intact_fraction": {
+   "measured": 1.0,
+   "limit": 1.0,
+   "pass": true
+  },
+  "added_echo_p95_ms": {
+   "measured": 0.244,
+   "limit": 1.0,
+   "pass": true
+  },
+  "flood_throughput_ratio": {
+   "measured": 0.891,
+   "limit": 0.8,
+   "pass": true
+  },
+  "private_kib_per_idle_pane": {
+   "measured": 134.0,
+   "limit": 1024,
+   "pass": true
+  }
+ },
+ "latency": {
+  "original": {
+   "n": 2000,
+   "p50_ms": 0.367,
+   "p95_ms": 0.568,
+   "p99_ms": 0.93
+  },
+  "keep": {
+   "n": 2000,
+   "p50_ms": 0.535,
+   "p95_ms": 0.812,
+   "p99_ms": 1.202
+  }
+ },
+ "throughput": {
+  "original": {
+   "mb": 200,
+   "median_s": 4.556,
+   "mb_per_s": 43.9,
+   "all_s": [
+    4.7,
+    4.49,
+    4.45,
+    4.82,
+    4.56
+   ]
+  },
+  "keep": {
+   "mb": 200,
+   "median_s": 5.112,
+   "mb_per_s": 39.1,
+   "all_s": [
+    5.16,
+    5.11,
+    4.78,
+    4.9,
+    5.19
+   ]
+  },
+  "ratio": 0.891
+ },
+ "memory": {
+  "panes": 20,
+  "keep_extra_private_kib": 134.0,
+  "keep_extra_pss_kib": 186.0,
+  "daemon_pss_per_plain_pane_kib": 10449
+ },
+ "recovery": {
+  "1": {
+   "median_ms": 87,
+   "max_ms": 91
+  },
+  "10": {
+   "median_ms": 243,
+   "max_ms": 259
+  },
+  "50": {
+   "median_ms": 1220,
+   "max_ms": 1236
+  }
+ }
+}
