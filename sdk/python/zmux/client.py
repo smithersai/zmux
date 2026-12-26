@@ -337,29 +337,35 @@ class AttachedPane:
 
         if self._client.is_closed:
             self._client._reconnect_socket()
-        elif not self.detached:
+        elif not self.detached and self in self._client._attached_panes:
             try:
-                self._client.detach(self.client_id)
+                self.detach()
             except (ZmuxRpcError, ZmuxConnectionError, ZmuxTimeoutError):
                 pass
 
         try:
-            result = self._client.attach_raw(
-                self.pane_id,
-                rows=target_rows,
-                cols=target_cols,
-                resume_from_offset=self.cursor_offset,
-                resume_generation=self.generation,
+            return self._client._call(
+                "client.attach",
+                build_attach_params(
+                    self.pane_id,
+                    rows=target_rows,
+                    cols=target_cols,
+                    resume_from_offset=self.cursor_offset,
+                    resume_generation=self.generation,
+                ),
+                on_attach=self._apply_reconnect,
             )
         except ZmuxRpcError as exc:
             if not exc.is_invalid_params:
                 raise
-            result = self._client.attach_raw(
-                self.pane_id,
-                rows=target_rows,
-                cols=target_cols,
+            return self._client._call(
+                "client.attach",
+                build_attach_params(self.pane_id, rows=target_rows, cols=target_cols),
+                on_attach=self._apply_reconnect,
             )
 
+    def _apply_reconnect(self, result: AttachResult) -> AttachResult:
+        delta = self._reassembler.apply_reconnect(result)
         self._attach_result = result
         self.client_id = result.client_id
         self.session_id = result.session_id
@@ -372,11 +378,9 @@ class AttachedPane:
         self.signal = result.signal
         self.detached = False
         self.detach_reason = None
-        self._client._register_attached_pane(self)
-
-        delta = self._reassembler.apply_reconnect(result)
         if delta:
             self._pending_chunks.append(delta)
+        self._client._register_attached_pane(self)
         return result
 
 
@@ -408,7 +412,7 @@ class ZmuxClient:
 
         self._decoder: FrameDecoder = FrameDecoder(max_frame_bytes=max_frame_bytes)
         self._next_id: int = 1
-        self._buffered_responses: dict[int | str, dict[str, Any]] = {}
+        self._pending: dict[int | str, Callable[[dict[str, Any]], None]] = {}
         self._notifications: deque[Notification] = deque(maxlen=4096)
         self._listeners: list[NotificationCallback] = []
         self._attached_panes: list[AttachedPane] = []
@@ -522,7 +526,7 @@ class ZmuxClient:
             verify_peer_uid=self._verify_peer_uid,
         )
         self._decoder = FrameDecoder(max_frame_bytes=self._max_frame_bytes)
-        self._buffered_responses.clear()
+        self._attached_panes.clear()
 
     @property
     def socket_path(self) -> str:
@@ -536,6 +540,7 @@ class ZmuxClient:
         """Close the UNIX socket connection."""
         sock = self._sock
         self._sock = None
+        self._pending.clear()
         if sock is not None:
             try:
                 sock.close()
@@ -607,7 +612,9 @@ class ZmuxClient:
             if req_id is None and "error" in frame and isinstance(frame["error"], dict):
                 raise ZmuxRpcError.from_rpc_error(frame["error"])
             if isinstance(req_id, (int, str)) and not isinstance(req_id, bool):
-                self._buffered_responses[req_id] = frame
+                complete = self._pending.pop(req_id, None)
+                if complete is not None:
+                    complete(frame)
                 return
 
         raise ZmuxProtocolError(f"unexpected JSON-RPC frame: {frame!r}")
@@ -658,6 +665,16 @@ class ZmuxClient:
         timeout: float | None = None,
     ) -> Any:
         """Send a JSON-RPC request and return its decoded `result` payload."""
+        return self._call(method, params, timeout=timeout)
+
+    def _call(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        *,
+        timeout: float | None = None,
+        on_attach: Callable[[AttachResult], Any] | None = None,
+    ) -> Any:
         sock = self._require_socket()
         request_id = self._next_id
         self._next_id += 1
@@ -666,28 +683,71 @@ class ZmuxClient:
         deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
         payload = encode_request(method, params, request_id)
 
+        received = False
+        sent = False
+        result: Any = None
+        error: Exception | None = None
+
+        def complete(response: dict[str, Any]) -> None:
+            nonlocal received, result, error
+            received = True
+            try:
+                if "error" in response and isinstance(response["error"], dict):
+                    raise ZmuxRpcError.from_rpc_error(response["error"])
+                if "result" not in response:
+                    raise ZmuxProtocolError(f"JSON-RPC reply for {method!r} missing 'result' and 'error'")
+                result = response["result"]
+                # Install pane state before dispatching the next frame from this read.
+                if on_attach is not None:
+                    result = on_attach(AttachResult.from_dict(result))
+            except Exception as exc:
+                error = exc
+
+        self._pending[request_id] = complete
         try:
-            sock.settimeout(effective_timeout)
-            sock.sendall(payload)
-        except socket.timeout as exc:
-            raise ZmuxTimeoutError(f"timed out sending RPC {method!r}") from exc
-        except OSError as exc:
-            self.close()
-            raise ZmuxConnectionError(f"socket write failed during {method!r}: {exc}") from exc
+            try:
+                sock.settimeout(effective_timeout)
+                sock.sendall(payload)
+                sent = True
+            except socket.timeout as exc:
+                raise ZmuxTimeoutError(f"timed out sending RPC {method!r}") from exc
+            except OSError as exc:
+                self.close()
+                raise ZmuxConnectionError(f"socket write failed during {method!r}: {exc}") from exc
 
-        while request_id not in self._buffered_responses:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if remaining is not None and remaining <= 0.0:
-                raise ZmuxTimeoutError(f"timed out waiting for RPC {method!r} reply")
-            if not self._pump_once(remaining):
-                raise ZmuxConnectionError(f"zmuxd closed connection while awaiting {method!r}")
+            while not received:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if remaining is not None and remaining <= 0.0:
+                    raise ZmuxTimeoutError(f"timed out waiting for RPC {method!r} reply")
+                if not self._pump_once(remaining):
+                    raise ZmuxConnectionError(f"zmuxd closed connection while awaiting {method!r}")
+            if error is not None:
+                raise error
+            return result
+        except BaseException:
+            if isinstance(result, AttachedPane):
+                self._unregister_attached_pane(result)
+                if self._sock is sock and not result.detached:
+                    self._discard_attach(result.client_id)
+            raise
+        finally:
+            pending = self._pending.pop(request_id, None)
+            if on_attach is not None and sent and pending is not None and self._sock is sock:
+                # A timed-out attach can still succeed on the daemon.
+                self._pending[request_id] = self._discard_attach_response
 
-        response = self._buffered_responses.pop(request_id)
-        if "error" in response and isinstance(response["error"], dict):
-            raise ZmuxRpcError.from_rpc_error(response["error"])
-        if "result" not in response:
-            raise ZmuxProtocolError(f"JSON-RPC reply for {method!r} missing 'result' and 'error'")
-        return response["result"]
+    def _discard_attach_response(self, response: dict[str, Any]) -> None:
+        result = response.get("result")
+        if isinstance(result, dict) and "error" not in response:
+            client_id = result.get("clientId")
+            if isinstance(client_id, str):
+                self._discard_attach(client_id)
+
+    def _discard_attach(self, client_id: str) -> None:
+        try:
+            self.notify("client.detach", {"clientId": client_id})
+        except (ZmuxConnectionError, ZmuxTimeoutError):
+            pass
 
     # -----------------------------------------------------------------------
     # v0.4.0 D1-D6 RPC methods
@@ -904,7 +964,7 @@ class ZmuxClient:
         replay_mode: str | None = None,
     ) -> AttachedPane:
         """Attach to a pane and return a high-level `AttachedPane` controller."""
-        result = self.attach_raw(
+        params = build_attach_params(
             target,
             rows=rows,
             cols=cols,
@@ -915,7 +975,7 @@ class ZmuxClient:
             resize_policy=resize_policy,
             replay_mode=replay_mode,
         )
-        return AttachedPane(self, result)
+        return self._call("client.attach", params, on_attach=lambda result: AttachedPane(self, result))
 
     def detach(self, client_id: str) -> bool:
         """Call `client.detach`."""

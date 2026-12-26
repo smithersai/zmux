@@ -19,8 +19,12 @@ import time
 import unittest
 from collections.abc import Callable
 
-from test_live_daemon import LiveDaemonBase
 from zmux import ZmuxClient
+
+if __package__:
+    from .test_live_daemon import LiveDaemonBase
+else:
+    from test_live_daemon import LiveDaemonBase
 
 RAW_CAT = "stty raw -echo; printf 'ready\\n'; exec cat"
 WAIT_SECONDS = 15.0
