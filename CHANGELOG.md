@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1] - 2026-12-25
+
+- Keep SSH and Python attachments from losing output around the first reply or pane exit.
+- Preserve wide terminal cells, replay state and scrollback across resizes.
+- Respect pane wait and execution timeouts in the TypeScript client.
+- Deliver compiled Node entry points, declarations and the WebSocket launcher in the TypeScript archive.
+- Verify the packed SDK in a clean installation before publication.
+
 ## [0.5.0] - 2026-11-27
 
 Terminal intelligence, zero-poll OS event reactor, agent-native JSON-RPC extensions, unified `zmux` CLI with built-in MCP server and SSH attach, canonical OpenRPC 1.3.2 schema, official TypeScript and Python SDKs, WebSocket/SSE web bridge, `libzmux` C99 ABI, and multi-channel packaging. All v0.4.0 D1-D6 wire contracts remain strictly backwards-compatible.

@@ -19,7 +19,7 @@ static void fail(const char *msg, int line) {
 static void test_version_and_status(void) {
     const char *ver = zmux_version();
     CHECK(ver != NULL);
-    CHECK(strcmp(ver, "0.5.0") == 0);
+    CHECK(strcmp(ver, "0.5.1") == 0);
 
     const zmux_status_t codes[] = {
         ZMUX_OK,
@@ -155,7 +155,7 @@ static void test_live_daemon(const char *sock_path) {
     CHECK(json != NULL);
     CHECK(len == strlen(json));
     CHECK(strstr(json, "\"result\"") != NULL);
-    CHECK(strstr(json, "\"0.5.0\"") != NULL);
+    CHECK(strstr(json, "\"0.5.1\"") != NULL);
     zmux_string_free(json);
 
     json = NULL;

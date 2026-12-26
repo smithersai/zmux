@@ -110,7 +110,7 @@ class SyncLiveDaemonTests(LiveDaemonBase):
             idle_seconds=60,
         ) as client:
             pong = client.ping()
-            self.assertEqual(pong.version, "0.5.0")
+            self.assertEqual(pong.version, "0.5.1")
             self.assertGreater(pong.pid, 0)
             self.assertEqual(pong.socket_path, self.socket_path)
             self.assertEqual(pong.sessions, 0)
@@ -230,8 +230,9 @@ class SyncLiveDaemonTests(LiveDaemonBase):
                 self.assertEqual(len(clients), 1)
                 self.assertEqual(clients[0].id, pane.client_id)
 
-                # Send two markers in one command and verify consecutive wait_for works without losing data.
-                pane.send("printf 'MARKER_ONE\\nMARKER_TWO\\n'", enter=True)
+                # Build markers in the shell. A PTY can echo input long before the shell starts reading,
+                # so matching the command itself would mistake the actual output for replay after reconnect.
+                pane.send("printf 'MARKER_%s\\n' ONE TWO", enter=True)
                 res1 = pane.wait_for(pattern="MARKER_ONE", timeout=5.0)
                 self.assertTrue(res1.matched)
                 self.assertEqual(res1.reason, "pattern")
@@ -253,7 +254,7 @@ class SyncLiveDaemonTests(LiveDaemonBase):
                 self.assertEqual(reattach.cols, 100)
                 self.assertGreaterEqual(pane.cursor_offset, prev_offset)
 
-                pane.send("echo AFTER_RECONNECT", enter=True)
+                pane.send("printf 'AFTER_%s\\n' RECONNECT", enter=True)
                 res3 = pane.wait_for(pattern="AFTER_RECONNECT", timeout=5.0)
                 self.assertTrue(res3.matched)
                 self.assertNotIn("MARKER_ONE", res3.text or "")
@@ -276,7 +277,7 @@ class SyncLiveDaemonTests(LiveDaemonBase):
                     self.assertGreaterEqual(len(switched_events), 1)
                     self.assertEqual(pane.pane_id, pane2.pane_id)
 
-                    pane.send("echo SWITCHED_TARGET_OK", enter=True)
+                    pane.send("printf 'SWITCHED_%s\\n' TARGET_OK", enter=True)
                     sw_wait = pane.wait_for(pattern="SWITCHED_TARGET_OK", timeout=5.0)
                     self.assertTrue(sw_wait.matched)
                 finally:
@@ -305,7 +306,7 @@ class AsyncLiveDaemonTests(LiveDaemonBase):
                 idle_seconds=60,
             ) as client:
                 pong = await client.ping()
-                self.assertEqual(pong.version, "0.5.0")
+                self.assertEqual(pong.version, "0.5.1")
                 self.assertEqual(pong.socket_path, self.socket_path)
 
                 created = await client.create_session("async-work", command="/bin/sh", rows=24, cols=80)

@@ -8,13 +8,13 @@ import { executePlaygroundRequest, simulateRingBuffer, simulateSessionTrace } fr
 
 const here = dirname(fileURLToPath(import.meta.url))
 
-test("daemon.ping returns protocol version 0.5.0", () => {
+test("daemon.ping returns protocol version 0.5.1", () => {
   const out = executePlaygroundRequest({
     mode: "rpc",
     frame: '{"jsonrpc":"2.0","id":1,"method":"daemon.ping"}'
   })
   assert.equal(out.ok, true)
-  assert.equal(out.response.result.version, "0.5.0")
+  assert.equal(out.response.result.version, "0.5.1")
 })
 
 test("v0.5.0 agent-native methods validate cleanly", () => {
