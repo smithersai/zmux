@@ -93,7 +93,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/protocol/frames.zig` | alloc×3, deinit×3, free×1, initCapacity×2 | `bdb6c8b012c77c04406d9178a85324225d16f323a1198270e51819b143f59966` |
 | `src/protocol/request.zig` | allocPrint×1, append×2, appendSlice×6, deinit×19, dupe×3, free×6, idJsonAlloc×1, nestedRequestAlloc×2, toOwnedSlice×2 | `1b9e040c84ea7db22cd5ab016ebad36e40a5686495dbbf0b70038fa13309e563` |
 | `src/protocol/text.zig` | appendSlice×2, deinit×3, free×2, sanitizeUtf8Alloc×2, toOwnedSlice×1 | `361935d536c228d5420f732f97a03a55da97bf18fa36709d72af2875ccc4b057` |
-| `src/protocol.zig` | alloc×3, deinit×8, free×10, initCapacity×4, toOwnedSlice×4 | `50a22e164d14ae6211409299aaa0a894efcfd8ec05d70157be7e430ef16af6a2` |
+| `src/protocol.zig` | alloc×3, deinit×8, free×10, initCapacity×4, toOwnedSlice×4 | `ffd815e3ab41dca25f428bb472260646b3155662aa9a8e4b187191c320513c03` |
 | `src/pty/child.zig` | close×18, dup2×2, execve×1, kill×2, openpty×1, pidfd_open×1, pipeCloexec×5, posix_openpt×1, waitpid×2 | `5ef459477c245280af4e2cad598fc7d38cde248d3b9e2717bc421a2e3770c821` |
 | `src/pty/env.zig` | alloc×1, allocPrint×1, allocPrintSentinel×1, allocSentinel×2, append×4, deinit×21, ensureTotalCapacity×1, free×2 | `62e5406ed65ff303be344fc3065e8e0f2b8e0be1a2e4c99a3bc6fd74ba4e0e21` |
 | `src/pty/proc.zig` | appendSlice×1, close×2, deinit×1, kill×2, spawn×1, toOwnedSlice×1 | `1593d258e716d8646e1b56dc17f055136b19207c8aec437319561fefdd8b1fb3` |
