@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   ensureBinary,
@@ -235,11 +236,11 @@ test("runCli and spawnBinary propagate exit codes and forward signals cleanly", 
     const sigBin = path.join(tmpDir, "sig-zmux");
     makeExecutableScript(
       sigBin,
-      `trap 'echo got-term > "${markerFile}"; exit 0' TERM\necho READY\nwhile true; do sleep 0.05; done`,
+      `trap 'echo got-term > "${markerFile}"; exit 0' TERM\necho READY\ni=0\nwhile [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\nexit 99`,
     );
 
     const binEntry = path.resolve(
-      path.dirname(new URL(import.meta.url).pathname),
+      path.dirname(fileURLToPath(import.meta.url)),
       "../bin/zmux.mjs",
     );
     const launcherProc = spawn(process.execPath, [binEntry], {
@@ -291,5 +292,76 @@ test("runCli and spawnBinary propagate exit codes and forward signals cleanly", 
     assert.equal(res.exitCode, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+const forwardedSignals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+const listeners = () => forwardedSignals.map((sig) => process.listeners(sig));
+
+test("installs signal handlers before the native process can announce READY", async (t) => {
+  const before = listeners();
+  const original = ChildProcess.prototype.spawn;
+  let atSpawn;
+  t.mock.method(ChildProcess.prototype, "spawn", function (...args) {
+    atSpawn = listeners();
+    return original.apply(this, args);
+  });
+  const result = await spawnBinary(process.execPath, ["-e", "process.exit(0)"], {
+    stdio: "ignore",
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(listeners(), before);
+  for (const [i, sig] of forwardedSignals.entries()) {
+    assert.equal(atSpawn[i].length, before[i].length + 1, sig);
+  }
+});
+
+test("releases signal handlers on synchronous and asynchronous spawn failures", async () => {
+  const before = listeners();
+  await assert.rejects(spawnBinary("invalid\0path"), { code: "ERR_INVALID_ARG_VALUE" });
+  assert.deepEqual(listeners(), before);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-no-executable-"));
+  try {
+    await assert.rejects(spawnBinary(path.join(dir, "missing")), {
+      code: "ENOENT",
+    });
+  } finally {
+    fs.rmdirSync(dir);
+  }
+  assert.deepEqual(listeners(), before);
+});
+
+test("forwards SIGTERM after the child handles SIGHUP and continues", { timeout: 10000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-cli-repeat-"));
+  const native = path.join(dir, "sig-zmux");
+  makeExecutableScript(native, `trap 'echo RELOADED' HUP
+trap 'echo STOPPED; exit 0' TERM
+echo READY
+i=0
+while [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done
+exit 99`);
+  const launcher = spawn(process.execPath, [fileURLToPath(new URL("../bin/zmux.mjs", import.meta.url))], {
+    env: { ...process.env, ZMUX_BIN: native },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  try {
+    const closed = new Promise((resolve, reject) => {
+      launcher.once("close", resolve);
+      launcher.once("error", reject);
+    });
+    let output = "";
+    let sentHup = false;
+    let sentTerm = false;
+    launcher.stdout.on("data", (data) => {
+      output += data;
+      if (!sentHup && output.includes("READY")) sentHup = launcher.kill("SIGHUP");
+      if (!sentTerm && output.includes("RELOADED")) sentTerm = launcher.kill("SIGTERM");
+    });
+    const code = await closed;
+    assert.equal(output.trim(), "READY\nRELOADED\nSTOPPED");
+    assert.equal(code, 0);
+  } finally {
+    if (launcher.exitCode === null && launcher.signalCode === null) launcher.kill("SIGKILL");
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

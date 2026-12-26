@@ -341,15 +341,14 @@ export function spawnBinary(
   { env = process.env, stdio = "inherit" } = {},
 ) {
   return new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, argv, {
-      stdio,
-      env,
-    });
-
+    // The child can announce readiness before spawn returns. Install the
+    // listeners first so Node queues signals until JS regains control.
+    let child;
     const signalHandlers = new Map();
     for (const sig of FORWARDED_SIGNALS) {
       const handler = () => {
-        if (!child.killed) {
+        // A handled signal sets child.killed even when the child keeps running.
+        if (child && child.exitCode === null && child.signalCode === null) {
           try {
             child.kill(sig);
           } catch {
@@ -367,6 +366,14 @@ export function spawnBinary(
       }
       signalHandlers.clear();
     };
+
+    try {
+      child = spawn(binaryPath, argv, { stdio, env });
+    } catch (err) {
+      cleanupListeners();
+      reject(err);
+      return;
+    }
 
     child.on("error", (err) => {
       cleanupListeners();
