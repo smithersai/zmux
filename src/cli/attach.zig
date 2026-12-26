@@ -314,6 +314,7 @@ const TrackedLoop = struct {
         assert(self.sent_out == 0 or self.pending_out != null);
         if (self.pending_out == null) {
             try drainBuffered(self.allocator, self.client, self.state, &self.pending_out, &self.eof_outcome);
+            if (self.pending_out != null) self.quiet_until = null;
         }
         if (self.eof_outcome) |out| {
             if (self.pending_out == null and (out != .detached or self.outbound.pending().len == 0)) return out;

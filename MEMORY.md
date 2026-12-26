@@ -32,7 +32,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/c_api.zig` | accept×1, append×1, captureLinesAlloc×1, close×10, create×1, destroy×2, free×4, join×1, socketPair×8, spawn×1, unixStreamSocket×1 | `6a5a8fed2f2a5d9e6935cfbf4ea19cec59246db2771ed256e3612b29465d9b6e` |
 | `src/cli/args.zig` | none | `e816ce66ac742ec98d3d644cddf42e007cb929b4dd88935a5174eae42c3722f1` |
 | `src/cli/args_sub.zig` | none | `ae44e8e1aa28b3b644cb0ba5527180de8b63d817bc5f8c2930aefedb78d10838` |
-| `src/cli/attach.zig` | close×10, deinit×19, dupe×1, free×7, join×1, nextBufferedLineAlloc×1, pipe×4, put×1, readLineAlloc×2, socketPair×2, spawn×1 | `cbaf4525feca537760f7d9a0fed6641ee8523bac39e29101669518b117ce067a` |
+| `src/cli/attach.zig` | close×10, deinit×19, dupe×1, free×7, join×1, nextBufferedLineAlloc×1, pipe×4, put×1, readLineAlloc×2, socketPair×2, spawn×1 | `2cd755e47f4ec03b3d4b24f7f59ab1372a79476876b074efd6e4e5721c83030d` |
 | `src/cli/doctor.zig` | allocPrint×1, deinit×7, dupe×2, executablePathAlloc×1, free×10, toOwnedSlice×1 | `d6bfbf79142acc0b6593e67480d318ef2f9dd0934b8757d6dda93e19f40960fc` |
 | `src/cli/help.zig` | none | `308155b321a496c4d244602ef4a93e75058cca668d93fbf2e2844785c9cf1811` |
 | `src/cli/mcp.zig` | allocPrint×2, close×5, deinit×7, free×16, pipe×2, readLineAllocMaybe×1, socketPair×1 | `b3e548ef5e89be752a880e35ad48165c2d62b22b77a478a14774e41acfde3a5b` |
