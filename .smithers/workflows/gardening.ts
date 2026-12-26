@@ -3,17 +3,12 @@ import { Node } from "@smthrs/plan"
 import { CiJob } from "@smthrs/sandbox"
 import { Schema } from "effect"
 
-const promptCheck = CiJob.make("gardening-prompt", {
+const factoryAndSpec = CiJob.make("factory-and-spec", {
   steps: [
     {
       name: "verify-prompt",
       run: "test -s .smithers/prompts/gardening.md && head -n 5 .smithers/prompts/gardening.md"
-    }
-  ]
-})
-
-const factoryAndSpec = CiJob.make("factory-and-spec", {
-  steps: [
+    },
     { name: "validate-factory", run: "node .smithers/scripts/validate-factory.mjs", timeoutSeconds: 180 },
     { name: "site-check", run: "node --test .smithers/scripts/site-check.test.mjs", timeoutSeconds: 180 },
     { name: "openrpc-spec", run: "node --test protocol/validate-spec.test.mjs", timeoutSeconds: 120 }
@@ -48,13 +43,11 @@ export default Flow.make("gardening", {
     event: Schema.String
   },
   success: Schema.Struct({
-    promptCheck: CiJob.Result,
     factoryAndSpec: CiJob.Result,
     zigAndUphill: CiJob.Result
   }),
   body: (run) =>
     Node.all({
-      promptCheck: promptCheck.call(run),
       factoryAndSpec: factoryAndSpec.call(run),
       zigAndUphill: zigAndUphill.call(run)
     })
