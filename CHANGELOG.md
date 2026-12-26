@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.2] - 2026-12-26
+
+- Forward termination signals to the native process even when it reports readiness immediately.
+- Keep forwarding signals if the child handles a hangup and continues running.
+- Select the requested CLI version from the caller-provided environment.
+- Skip redundant downloads when the release bundle includes both helper binaries.
+- Preserve diagnostic output when a Zig fuzz worker fails.
+- Pin release tags to the commit used to build the binaries.
+
 ## [0.5.1] - 2026-12-25
 
 - Keep SSH and Python attachments from losing output around the first reply or pane exit.

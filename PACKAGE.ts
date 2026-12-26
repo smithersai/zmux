@@ -327,7 +327,8 @@ const testPackaging = S.Shell.Test({
     "scripts/run-fuzz.test.mjs",
     "scripts/generate-homebrew.test.mjs",
     "scripts/skill-sync.test.mjs",
-    "sdk/cli-npm/test/launcher.test.mjs"
+    "sdk/cli-npm/test/launcher.test.mjs",
+    "sdk/cli-npm/test/options.test.mjs"
   ],
   data: [
     S.file("scripts/install.sh"),

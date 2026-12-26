@@ -96,7 +96,7 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
     const client = await ZmuxClient.connect({ socketPath });
     try {
       const ping = await client.ping();
-      expect(ping.version).toBe("0.5.1");
+      expect(ping.version).toBe("0.5.2");
       expect(ping.socketPath).toBe(socketPath);
       expect(ping.pid).toBeGreaterThan(0);
 
@@ -230,7 +230,7 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
       });
       try {
         const ping = await client.ping();
-        expect(ping.version).toBe("0.5.1");
+        expect(ping.version).toBe("0.5.2");
         expect(ping.socketPath).toBe(tmp.socketPath);
         await client.shutdown();
       } finally {
@@ -290,7 +290,7 @@ describe("live zmuxd integration: ZmuxClient, AttachedPane, zmux-ws bridge, xter
     expect(rpcRes.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
     const rpcBody = (await rpcRes.json()) as { id: number; result: { version: string } };
     expect(rpcBody.id).toBe(9);
-    expect(rpcBody.result.version).toBe("0.5.1");
+    expect(rpcBody.result.version).toBe("0.5.2");
 
     // 5. SSE /events live stream
     const unauthSse = await fetch(`${b.httpUrl}/events`);

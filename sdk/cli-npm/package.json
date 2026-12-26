@@ -1,6 +1,6 @@
 {
   "name": "@smithers/zmux-cli",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Zero-dependency npm and bunx CLI launcher for zmux with SHA-256 verified binary caching",
   "type": "module",
   "license": "MIT",
@@ -19,7 +19,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test test/launcher.test.mjs"
+    "test": "node --test test/launcher.test.mjs test/options.test.mjs && node scripts/check-package.mjs"
   },
   "repository": {
     "type": "git",

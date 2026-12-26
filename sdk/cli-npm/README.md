@@ -47,10 +47,12 @@ Any sibling `zmuxd` and `zmux-connect` binaries inside the verified tarball are 
 - `ZMUX_VERSION`: Select the cached or downloaded release (defaults to the launcher package version). An explicit binary or a binary on `PATH` still wins.
 - `ZMUX_RELEASE_BASE_URL`: Set the directory URL containing `SHA256SUMS` and the release archives, for example on an internal mirror.
 
+The JavaScript API uses the environment passed to `ensureBinary`. An explicit `version` takes precedence over `env.ZMUX_VERSION`, followed by the launcher package version. Omit `env` to use the current process environment.
+
 ## Running tests
 
-From the repository root, run the launcher tests with local fixtures.
+From the repository root, run the launcher tests and check a clean offline installation with local fixtures.
 
 ```sh
-node --test sdk/cli-npm/test/launcher.test.mjs
+npm test --prefix sdk/cli-npm
 ```
