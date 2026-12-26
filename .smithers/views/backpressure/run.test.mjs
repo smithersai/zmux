@@ -78,29 +78,38 @@ function auditFixture(t, category) {
 test("all-green Lighthouse categories do not emit backwards passing opportunities", (t) => {
   const report = auditFixture(t, {
     name: "style",
-    score: 100,
+    // Give each metric room to improve so the runner evaluates its items.
+    score: 95,
     metrics: [
-      { name: "coverage", score: 100, better: "higher", target: 90, items: [{ name: "covered", value: 95 }] },
-      { name: "length", score: 100, better: "lower", target: 70, items: [{ name: "small", value: 42 }] }
+      { name: "coverage", score: 95, better: "higher", target: 90, items: [{ name: "covered", value: 95 }] },
+      { name: "length", score: 95, better: "lower", target: 70, items: [{ name: "small", value: 42 }] }
     ]
   })
   assert.equal(report.categories[0].id, "style")
-  assert.ok(report.categories.every((c) => c.score === 100))
-  assert.deepEqual(report.opportunities, [])
+  assert.equal(report.categories[0].band, "good")
+  assert.deepEqual(report.opportunities.filter((item) => item.category === "style"), [])
 })
 
 test("a high-scoring category still reports its failed check and omits passing items", (t) => {
   const report = auditFixture(t, {
     name: "correctness",
     score: 99,
-    metrics: [{
-      name: "coverage", score: 95, better: "higher", target: 90,
-      items: [{ name: "covered", value: 95 }, { name: "missing", value: 70 }]
-    }]
+    metrics: [
+      {
+        name: "coverage", score: 95, better: "higher", target: 90,
+        items: [{ name: "covered", value: 95 }, { name: "missing", value: 70 }]
+      },
+      {
+        name: "length", score: 95, better: "lower", target: 70,
+        items: [{ name: "small", value: 42 }, { name: "large", value: 88 }]
+      }
+    ]
   })
-  assert.equal(report.opportunities.length, 1)
-  assert.equal(report.opportunities[0].metric, "coverage")
-  assert.equal(report.opportunities[0].item, "missing")
+  const failures = report.opportunities.filter((item) => item.category === "correctness")
+  assert.deepEqual(failures.map(({ metric, item }) => [metric, item]).sort(), [
+    ["coverage", "missing"],
+    ["length", "large"]
+  ])
 })
 
 test("release tags use the qualified commit and reject a different tag target", () => {
