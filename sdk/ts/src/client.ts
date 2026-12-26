@@ -494,7 +494,7 @@ export class ZmuxClient {
   }
 
   sendKey(params: SessionSendKeyParams, options?: RpcCallOptions): Promise<OkResult> {
-    return this.call<OkResult>("session.sendKey", params as Record<string, unknown>, options);
+    return this.call<OkResult>("session.sendKey", { ...params }, options);
   }
 
   renameSession(params: SessionRenameParams, options?: RpcCallOptions): Promise<MuxSnapshot> {
@@ -568,19 +568,19 @@ export class ZmuxClient {
     const body = Array.isArray(params) ? { panes: params } : params;
     return this.call<SubscribeEventsResult>(
       "events.subscribe",
-      body as Record<string, unknown>,
+      { ...body },
       options,
     );
   }
 
   bindKey(params: KeyBindParams, options?: RpcCallOptions): Promise<KeyBinding[]> {
-    return this.call<KeyBinding[]>("key.bind", params as Record<string, unknown>, options);
+    return this.call<KeyBinding[]>("key.bind", { ...params }, options);
   }
 
   dispatchKey(params: KeyDispatchParams, options?: RpcCallOptions): Promise<KeyDispatchResult> {
     return this.call<KeyDispatchResult>(
       "key.dispatch",
-      params as Record<string, unknown>,
+      { ...params },
       options,
     );
   }
@@ -609,11 +609,11 @@ export class ZmuxClient {
   }
 
   execPane(params: PaneExecParams, options?: RpcCallOptions): Promise<PaneExecResult> {
-    return this.call<PaneExecResult>("pane.exec", params as Record<string, unknown>, options);
+    return this.call<PaneExecResult>("pane.exec", { ...params }, options);
   }
 
   signalPane(params: PaneSignalParams, options?: RpcCallOptions): Promise<PaneSignalResult> {
-    return this.call<PaneSignalResult>("pane.signal", params as Record<string, unknown>, options);
+    return this.call<PaneSignalResult>("pane.signal", { ...params }, options);
   }
 
   closePane(params: string | PaneCloseParams, options?: RpcCallOptions): Promise<MuxSnapshot> {
@@ -654,7 +654,7 @@ export class ZmuxClient {
   }
 
   recordPane(params: PaneRecordParams, options?: RpcCallOptions): Promise<PaneRecordResult> {
-    return this.call<PaneRecordResult>("pane.record", params as Record<string, unknown>, options);
+    return this.call<PaneRecordResult>("pane.record", { ...params }, options);
   }
 
   // -------------------------------------------------------------------------

@@ -72,3 +72,7 @@ const handle = attachXterm(terminal, {
 cd sdk/ts
 bun test test/
 ```
+
+## Check the npm archive
+
+Run `npm ci` and `npm run check:package` in `sdk/ts`. The check builds the SDK, installs the archive into a temporary consumer and exercises the Node entry points, declarations, CLI and demo. To check a staged archive, run `node scripts/check-package.mjs /path/to/archive.tgz`.

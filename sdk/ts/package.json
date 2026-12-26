@@ -5,14 +5,24 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./xterm": "./src/xterm.ts",
-    "./bridge": "./src/bridge.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./xterm": {
+      "types": "./dist/xterm.d.ts",
+      "default": "./dist/xterm.js"
+    },
+    "./bridge": {
+      "types": "./dist/bridge.d.ts",
+      "default": "./dist/bridge.js"
+    }
   },
   "bin": {
-    "zmux-ws": "./src/bridge-cli.ts"
+    "zmux-ws": "./dist/bridge-cli.js"
   },
   "files": [
+    "dist",
     "src",
     "demo",
     "README.md",
@@ -24,7 +34,10 @@
   },
   "scripts": {
     "test": "bun test test/",
-    "bridge": "bun src/bridge-cli.ts"
+    "bridge": "bun src/bridge-cli.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "check:package": "node scripts/check-package.mjs",
+    "prepack": "npm run build"
   },
   "keywords": [
     "zmux",
@@ -41,5 +54,10 @@
     "type": "git",
     "url": "https://github.com/smithersai/zmux",
     "directory": "sdk/ts"
+  },
+  "types": "./dist/index.d.ts",
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "6.0.3"
   }
 }
