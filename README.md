@@ -490,6 +490,14 @@ lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axi
 | Tests and fuzzing | `zig build test`, `zig build fuzz --fuzz=25K`, `zig build fuzz-live --fuzz=200` | Unit and integration suites, allocation failures, concurrent accounting, live PTYs and UNIX sockets. |
 | Benchmarks | `zig build bench` and `python3 bench/ring_parity.py` | The ring comparison alternates fresh allocation and reuse. Each of 101 samples per mode passed byte-for-byte comparison in Cloudflare. It reports median, p95, p99 and IQR. |
 
+Replay [pane loss accounting](test/fuzz/pane_loss.zig) with
+`zig build fuzz -Dtest-filter="seeded pane loss" --summary all`. The test reports the seed
+and step on failure. It checks pending order after every operation and decodes each notice
+from the real queue. For each pane, only drops in the newest pending generation contribute
+bytes and a resume offset. The [Lean model](verify/lean/Zmux/Drop.lean) proves these totals
+and that popping a pane preserves other panes' histories, assuming byte sums fit in `u64`.
+Run `lake --dir verify/lean build` to check it.
+
 Every subsystem declares its exact Zig dependency closure in [`PACKAGE.ts`](PACKAGE.ts) and runs through Smithers Cloud ([smithers.sh/smithersai/zmux](https://smithers.sh/smithersai/zmux)) with shared read-only caching at `https://build.smithers.sh` and continuous Uphill Lighthouse backpressure audits:
 
 ```sh
