@@ -325,7 +325,13 @@ test "hangupForeground reaches a foreground job in its own process group" {
     const fg = try startTrappedForegroundJob(&child, "");
 
     child.hangupForeground();
-    try std.testing.expect(child.waitBlocking(5000));
+    // Keep reading like the pane loop. On macOS the shell can be exiting
+    // with its job already gone while the PTY still has pending output.
+    // EOF can precede waitpid, so use the remainder of the same deadline.
+    const deadline = sys.monotonicMs() + 5000;
+    const output = try proc.collectOutput(allocator, &child, 5000);
+    defer allocator.free(output);
+    try std.testing.expect(child.waitBlocking(@max(0, deadline - sys.monotonicMs())));
     // The job must have stopped running. Its PID may linger as a zombie
     // where nothing adopts and reaps orphans (a container without an init).
     var waited: usize = 0;
