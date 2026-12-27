@@ -33,6 +33,8 @@ await pane.detach();
 client.close();
 ```
 
+If the daemon connection closes, `output()` iterators finish and pending `waitFor()` calls reject. `pane.reconnect()` reuses the same client, so after a closed connection create a new `ZmuxClient` and attach again. A `dropped` event also fires when live output skips ahead of the last received offset.
+
 ## Browser xterm.js Adapter
 
 Start the local authenticated bridge with the demo UI enabled:

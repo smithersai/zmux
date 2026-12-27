@@ -224,17 +224,26 @@ function spawnDetachedDaemon(
   socketPath: string,
   idleSeconds: number | undefined,
   env: Record<string, string | undefined>,
-): void {
+): { error?: Error } {
   const args = ["--socket", socketPath];
   if (idleSeconds !== undefined) {
     args.push("--idle-seconds", String(idleSeconds));
   }
-  const child = spawn(binary, args, {
-    detached: true,
-    stdio: "ignore",
-    env: env as NodeJS.ProcessEnv,
-  });
-  child.unref();
+  const outcome: { error?: Error } = {};
+  try {
+    const child = spawn(binary, args, {
+      detached: true,
+      stdio: "ignore",
+      env: env as NodeJS.ProcessEnv,
+    });
+    child.on("error", (err) => {
+      outcome.error = err;
+    });
+    child.unref();
+  } catch (err) {
+    outcome.error = err as Error;
+  }
+  return outcome;
 }
 
 export class ZmuxClient {
@@ -291,7 +300,7 @@ export class ZmuxClient {
         );
       }
 
-      spawnDetachedDaemon(binary, socketPath, options.daemonIdleSeconds, env);
+      const spawned = spawnDetachedDaemon(binary, socketPath, options.daemonIdleSeconds, env);
       const deadline = Date.now() + connectTimeoutMs;
       let backoffMs = 15;
       let connected: net.Socket | null = null;
@@ -307,6 +316,12 @@ export class ZmuxClient {
           lastErr = retryErr;
           if (!isRetryableConnectError(retryErr)) {
             throw retryErr;
+          }
+          if (spawned.error) {
+            throw new ZmuxConnectionError(
+              `Failed to spawn zmuxd from ${binary}: ${spawned.error.message}`,
+              { socketPath, code: (spawned.error as NodeJS.ErrnoException).code, cause: spawned.error },
+            );
           }
         }
       }

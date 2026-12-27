@@ -10,6 +10,7 @@ import { ZmuxClient } from "./client.ts";
 import { ZmuxRpcError } from "./errors.ts";
 import { DEFAULT_MAX_FRAME_BYTES, NdjsonFrameParser } from "./framing.ts";
 import { resolveSocketPath } from "./socket-path.ts";
+import type { ZmuxNotification } from "./types.ts";
 import {
   WS_CLOSE_CODE,
   WS_OPCODE,
@@ -258,11 +259,16 @@ export class ZmuxBridge {
   }
 
   get httpUrl(): string {
-    return `http://${this.host}:${this.boundPort}`;
+    return `http://${this.urlHost}:${this.boundPort}`;
   }
 
   get wsUrl(): string {
-    return `ws://${this.host}:${this.boundPort}/ws`;
+    return `ws://${this.urlHost}:${this.boundPort}/ws`;
+  }
+
+  private get urlHost(): string {
+    // IPv6 literals need brackets in a URL.
+    return net.isIPv6(this.host) ? `[${this.host}]` : this.host;
   }
 
   async start(): Promise<{ host: string; port: number; httpUrl: string; wsUrl: string }> {
@@ -548,6 +554,19 @@ export class ZmuxBridge {
       return;
     }
 
+    // Events can share a chunk with the subscribe response, so listen before sending it.
+    let early: ZmuxNotification[] = [];
+    let queuedBytes = 0;
+    let deliver = (notification: ZmuxNotification): void => {
+      queuedBytes += Buffer.byteLength(JSON.stringify(notification));
+      if (queuedBytes > this.maxClientBackpressureBytes) {
+        client.close();
+        return;
+      }
+      early.push(notification);
+    };
+    client.onNotification((notification) => deliver(notification));
+
     const panesParam = url.searchParams.get("panes");
     if (panesParam !== null && panesParam.length > 0) {
       const panes = panesParam
@@ -555,7 +574,13 @@ export class ZmuxBridge {
         .map((p) => p.trim())
         .filter((p) => p.length > 0);
       try {
-        await client.subscribeEvents(panes);
+        const subscribed = await client.subscribeEvents(panes);
+        // Before subscribing, the daemon may send events for any pane. Drop those.
+        const wanted = new Set(subscribed.panes ?? panes);
+        early = early.filter(({ params }) => {
+          const id = "pane_id" in params ? params.pane_id : "session_id" in params ? params.session_id : undefined;
+          return subscribed.all || id === undefined || wanted.has(id);
+        });
       } catch (err) {
         client.close();
         writeJson(res, 400, { error: (err as Error).message }, origin);
@@ -565,6 +590,11 @@ export class ZmuxBridge {
 
     if (disconnected) {
       client.close();
+      return;
+    }
+
+    if (client.closed) {
+      writeJson(res, 502, { error: "Daemon connection closed during subscription" }, origin);
       return;
     }
 
@@ -600,7 +630,7 @@ export class ZmuxBridge {
     };
     this.activeSse.add(handle);
 
-    client.onNotification((notification) => {
+    deliver = (notification) => {
       if (closed || res.writableEnded) return;
       if (
         res.writableLength > this.maxClientBackpressureBytes &&
@@ -610,7 +640,9 @@ export class ZmuxBridge {
       }
       const eventLine = `event: ${notification.method}\ndata: ${JSON.stringify(notification.params)}\n\n`;
       res.write(eventLine);
-    });
+    };
+    for (const notification of early) deliver(notification);
+    early = [];
 
     client.onClose(() => handle.close());
     req.on("close", () => handle.close());
