@@ -69,6 +69,50 @@ test("parseSha256Sums handles standard, binary-star, prefixed paths, and comment
   );
 });
 
+test("parseSha256Sums collapses CRLF duplicates by basename and hex case", () => {
+  const hash = SAMPLE_HASHES["macos-arm64"];
+  const parsed = parseSha256Sums(
+    `${hash.toUpperCase()}  dist/zmux-macos-arm64.tar.gz\r\n${hash}  ./zmux-macos-arm64.tar.gz\r\n`,
+  );
+
+  assert.deepEqual([...parsed], [["zmux-macos-arm64.tar.gz", hash]]);
+});
+
+test("parseSha256Sums rejects null content", () => {
+  assert.throws(
+    () => parseSha256Sums(null),
+    new Error("SHA256SUMS content must be a string"),
+  );
+});
+
+test("renderFormula normalizes custom base URLs and uses custom asset prefixes", () => {
+  const checksums = parseSha256Sums(makeSha256Sums(SAMPLE_HASHES, "custom-zmux"));
+  const template = [
+    "{{URL_MACOS_ARM64}} {{SHA256_MACOS_ARM64}}",
+    "{{URL_MACOS_X64}} {{SHA256_MACOS_X64}}",
+    "{{URL_LINUX_ARM64}} {{SHA256_LINUX_ARM64}}",
+    "{{URL_LINUX_X64}} {{SHA256_LINUX_X64}}",
+  ].join("\n");
+
+  const formula = renderFormula({
+    version: "0.5.0",
+    checksums,
+    baseUrl: "https://downloads.example.test/releases///",
+    assetPrefix: "custom-zmux",
+    template,
+  });
+
+  assert.equal(
+    formula,
+    [
+      `https://downloads.example.test/releases/custom-zmux-macos-arm64.tar.gz ${SAMPLE_HASHES["macos-arm64"]}`,
+      `https://downloads.example.test/releases/custom-zmux-macos-x64.tar.gz ${SAMPLE_HASHES["macos-x64"]}`,
+      `https://downloads.example.test/releases/custom-zmux-linux-arm64.tar.gz ${SAMPLE_HASHES["linux-arm64"]}`,
+      `https://downloads.example.test/releases/custom-zmux-linux-x64.tar.gz ${SAMPLE_HASHES["linux-x64"]}`,
+    ].join("\n"),
+  );
+});
+
 test("generateHomebrewFormula outputs valid Ruby formula with all 4 targets, URLs, checksums, and test do", () => {
   const formula = generateHomebrewFormula({
     version: "v0.5.0",

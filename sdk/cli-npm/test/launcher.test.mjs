@@ -58,6 +58,23 @@ test("resolveTarget maps all 4 host targets and rejects unsupported ones", () =>
   assert.throws(() => resolveTarget("linux", "ia32"), /unsupported zmux platform/);
 });
 
+test("package manifest ships the zmux executable inside the included bin directory", () => {
+  const packageRoot = fileURLToPath(new URL("../", import.meta.url));
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"),
+  );
+
+  assert.equal(manifest.bin.zmux, "./bin/zmux.mjs");
+  assert.ok(manifest.files.includes("bin"));
+
+  const executable = path.resolve(packageRoot, manifest.bin.zmux);
+  assert.equal(
+    path.relative(path.join(packageRoot, "bin"), executable),
+    "zmux.mjs",
+  );
+  assert.ok(fs.statSync(executable).isFile());
+});
+
 test("getCacheDir uses ~/.cache/zmux/bin/<version> and respects ZMUX_CACHE_DIR", () => {
   assert.equal(
     getCacheDir("v0.5.0", { homeDir: "/home/alice", env: {} }),

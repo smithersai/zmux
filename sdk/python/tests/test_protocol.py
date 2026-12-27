@@ -84,6 +84,36 @@ class ErrorMappingTests(unittest.TestCase):
         t_err = ZmuxRpcError(ErrorCode.SESSION_ERROR, "terminated", "SessionTerminated")
         self.assertTrue(t_err.is_terminated)
 
+    def test_from_rpc_error_boolean_code_falls_back_to_internal_error(self) -> None:
+        for raw_code in (True, False):
+            with self.subTest(code=raw_code):
+                err = ZmuxRpcError.from_rpc_error({"code": raw_code, "message": "boolean code"})
+                self.assertEqual(err.code, ErrorCode.INTERNAL_ERROR)
+                self.assertEqual(err.kind, "internal")
+                self.assertEqual(err.message, "boolean code")
+                self.assertIsNone(err.data)
+
+    def test_from_rpc_error_boolean_code_preserves_explicit_data_kind(self) -> None:
+        err = ZmuxRpcError.from_rpc_error({"code": True, "data": {"kind": "conflict"}})
+        self.assertEqual(err.code, -32603)
+        self.assertEqual(err.kind, "conflict")
+        self.assertTrue(err.is_conflict)
+        self.assertEqual(err.message, "unknown error")
+        self.assertEqual(err.data, {"kind": "conflict"})
+
+    def test_from_rpc_error_empty_data_kind_uses_code_default(self) -> None:
+        err = ZmuxRpcError.from_rpc_error(
+            {
+                "code": ErrorCode.METHOD_NOT_FOUND,
+                "message": "MethodNotFound",
+                "data": {"kind": "", "method": "pane.missing"},
+            }
+        )
+        self.assertEqual(err.code, ErrorCode.METHOD_NOT_FOUND)
+        self.assertEqual(err.kind, "method_not_found")
+        self.assertEqual(err.data, {"kind": "", "method": "pane.missing"})
+        self.assertTrue(err.is_method_not_found)
+
 
 class FramingTests(unittest.TestCase):
     def test_partial_chunks_and_multiline_bursts(self) -> None:
