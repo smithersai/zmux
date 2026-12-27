@@ -210,6 +210,8 @@
         "src/cli/mcp.zig",
         "src/c_api.zig",
         "include/zmux.h",
+        "sdk/python/zmux/client.py",
+        "sdk/python/zmux/async_client.py",
         "protocol/openrpc.json"
       ],
       "related": [

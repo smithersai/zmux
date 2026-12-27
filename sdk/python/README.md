@@ -113,6 +113,8 @@ async with await client.attach(pane_id) as pane:
 
 If several panes share a closed connection, reconnecting one pane reopens the client. Other panes return any buffered output and then report end of stream until you call `reconnect()` on each of them.
 
+If a listener registered with `client.on_notification()` raises an exception, the synchronous client logs the traceback through `zmux.client` and continues delivering notifications and replies. Interrupts still propagate.
+
 ## Socket path resolution
 
 `resolve_socket_path` follows the exact precedence implemented in `src/socket_path.zig`:

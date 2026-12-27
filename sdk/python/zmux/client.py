@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import time
@@ -53,6 +54,8 @@ from .protocol import (
     parse_notification,
 )
 from .socket_path import resolve_socket_path
+
+_logger = logging.getLogger(__name__)
 
 NotificationCallback = Callable[[Notification], None]
 
@@ -628,7 +631,10 @@ class ZmuxClient:
             for pane in list(self._attached_panes):
                 pane._handle_notification(event)
             for listener in list(self._listeners):
-                listener(event)
+                try:
+                    listener(event)
+                except Exception:
+                    _logger.exception("zmux notification callback failed")
             return
 
         if "id" in frame:

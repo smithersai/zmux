@@ -11,7 +11,7 @@ from collections import deque
 from typing import Any
 from unittest.mock import Mock, patch
 
-from zmux import AsyncZmuxClient, ZmuxClient, ZmuxRpcError, ZmuxTimeoutError
+from zmux import AsyncZmuxClient, ZmuxClient, ZmuxProtocolError, ZmuxRpcError, ZmuxTimeoutError
 
 PANE_ID = "pane-1"
 GENERATION = 3
@@ -130,6 +130,30 @@ def _async_client(*exchanges: Exchange) -> AsyncZmuxClient:
 
 
 class SyncAttachDeliveryTests(unittest.TestCase):
+    def test_listener_error_preserves_other_listeners_and_same_read_reply(self) -> None:
+        burst = ("daemon.ping", (_output(LIVE), {"result": {"version": "0.4.0"}}))
+        with _sync_client(burst) as client:
+            events = []
+            client.on_notification(Mock(side_effect=ValueError("callback failed")))
+            client.on_notification(events.append)
+            with self.assertLogs("zmux.client", level="ERROR") as logs:
+                self.assertEqual(client.ping().version, "0.4.0")
+            self.assertIn("ValueError: callback failed", logs.output[0])
+            self.assertEqual([event.method for event in events], ["pane_output"])
+            self.assertEqual(client.drain_notifications(), events)
+
+    def test_listener_interrupt_propagates(self) -> None:
+        with _sync_client(("daemon.ping", (_output(LIVE),))) as client:
+            client.on_notification(Mock(side_effect=KeyboardInterrupt))
+            with self.assertRaises(KeyboardInterrupt):
+                client.ping()
+
+    def test_listener_error_does_not_hide_malformed_reply(self) -> None:
+        with _sync_client(("daemon.ping", (_output(LIVE), {}))) as client:
+            client.on_notification(Mock(side_effect=ValueError("callback failed")))
+            with self.assertLogs("zmux.client", level="ERROR"), self.assertRaises(ZmuxProtocolError):
+                client.ping()
+
     def test_timed_out_wait_preserves_unmatched_output(self) -> None:
         with _sync_client(CLEAN_ATTACH) as client:
             pane = client.attach(PANE_ID)

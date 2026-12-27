@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep delivering notifications and replies when a synchronous Python listener raises an exception.
+
 ## [0.5.3] - 2026-12-27
 
 - Keep exit codes and terminating signals mutually exclusive when Linux reports an ambiguous wait status.

@@ -23,5 +23,5 @@ Every `NativeSession` feeds raw PTY output simultaneously into its byte-level `S
 
 - **Canonical wire contract (`protocol/openrpc.json`)**: documents all 39 JSON-RPC methods, 13 notifications, 61 schemas, and 11 error kinds, cross-checked against `src/server/*.zig` and `src/protocol.zig` by `protocol/validate-spec.mjs`.
 - **TypeScript / Bun / Node SDK (`sdk/ts/`, `@smithers/zmux`)**: zero-dependency `ZmuxClient`, `AttachedPane` offset/generation reconciler, `@smithers/zmux/xterm` web terminal adapter, and authenticated `zmux-ws` WebSocket + HTTP `/rpc` + SSE `/events` bridge with strict Origin verification.
-- **Python 3.10+ SDK (`sdk/python/`)**: zero-dependency sync (`ZmuxClient`) and `asyncio` (`AsyncZmuxClient`) clients with `AttachedPane` stream helpers and byte-exact socket-path parity.
+- **Python 3.10+ SDK (`sdk/python/`)**: zero-dependency sync (`ZmuxClient`) and `asyncio` (`AsyncZmuxClient`) clients with `AttachedPane` stream helpers and byte-exact socket-path parity. Both clients continue dispatching notifications and replies when a listener raises an ordinary exception.
 - **C99 static library (`include/zmux.h`, `src/c_api/`, `libzmux.a`)**: exposes opaque handles for `zmux_scrollback_t`, `zmux_client_t`, and `zmux_vt_t` for Swift, Rust, Go, and C host embeddings.
