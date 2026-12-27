@@ -215,3 +215,84 @@ fn fuzzFailedSnapshotRetry(_: void, smith: *std.testing.Smith) !void {
 test "fuzz: failed snapshot is retryable after eviction" {
     try std.testing.fuzz({}, fuzzFailedSnapshotRetry, .{ .corpus = &.{corpus.sliceSeed("abcdefgh")} });
 }
+
+// Use the entire unbounded stream as the reference. An eviction and an
+// explicit byte limit can each cut through a different UTF-8 sequence.
+fn checkWindow(
+    ring: *const ScrollbackBuffer,
+    stream: []const u8,
+    max_bytes: usize,
+    max_lines: usize,
+) !void {
+    const allocator = std.testing.allocator;
+    const retained = @min(stream.len, ring.capacity());
+    const n = @min(retained, max_bytes);
+    const expected = stream[stream.len - n ..];
+    try std.testing.expectEqual(retained, ring.len);
+
+    const spans = ring.view().spans(retained - n);
+    try std.testing.expectEqual(n, spans[0].len + spans[1].len);
+    try std.testing.expectEqualSlices(u8, expected[0..spans[0].len], spans[0]);
+    try std.testing.expectEqualSlices(u8, expected[spans[0].len..], spans[1]);
+
+    const tail = try ring.snapshotTail(allocator, max_bytes);
+    defer allocator.free(tail.bytes);
+    try std.testing.expectEqualSlices(u8, expected, tail.bytes);
+    try std.testing.expectEqual(@as(u64, stream.len - n), tail.start_offset);
+    try std.testing.expectEqual(@as(u64, stream.len), tail.end_offset);
+
+    const lines = try ring.captureLastLinesBounded(allocator, max_lines, max_bytes);
+    defer allocator.free(lines);
+    const reference = try referenceCaptureLastLines(allocator, expected, max_lines, stream.len > n);
+    defer allocator.free(reference);
+    try std.testing.expectEqualSlices(u8, reference, lines);
+    try std.testing.expectEqual(@as(u64, stream.len - retained), ring.startOffset());
+    try std.testing.expectEqual(@as(u64, stream.len), ring.endOffset());
+}
+
+test "every short two-append split and byte window agrees with the stream" {
+    const bytes = "a\n\x00\xf0\x9f\x8c\x8d\n\n\x80\x81\x82\x83\r\nb\nc";
+    for (0..9) |cap| {
+        for (0..bytes.len + 1) |len| {
+            for (0..len + 1) |split| {
+                var ring = try ScrollbackBuffer.init(std.testing.allocator, cap);
+                defer ring.deinit();
+                ring.append(bytes[0..split]);
+                ring.append(bytes[split..len]);
+                for (0..cap + 2) |limit| {
+                    try checkWindow(&ring, bytes[0..len], limit, (split + limit) % 4);
+                }
+                try checkWindow(&ring, bytes[0..len], std.math.maxInt(usize), std.math.maxInt(usize));
+            }
+        }
+    }
+}
+
+fn fuzzWindowRetry(_: void, smith: *std.testing.Smith) !void {
+    var bytes: [512]u8 = undefined;
+    const stream = corpus.drawBytes(smith, &bytes);
+    const split = smith.valueRangeAtMost(u16, 0, @intCast(stream.len));
+    const cap = smith.valueRangeAtMost(u16, 0, bytes.len);
+    const limit = smith.valueRangeAtMost(u16, 0, cap + 1);
+    const lines = smith.valueRangeAtMost(u8, 0, 32);
+    var ring = try ScrollbackBuffer.init(std.testing.allocator, cap);
+    defer ring.deinit();
+    ring.append(stream[0..split]);
+    ring.append(stream[split..]);
+
+    if (ring.len > 0 and limit > 0) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, ring.snapshotTail(failing.allocator(), limit));
+    }
+    try checkWindow(&ring, stream, limit, lines);
+}
+
+test "fuzz: bounded reads after a failed tail allocation preserve the stream" {
+    try std.testing.fuzz({}, fuzzWindowRetry, .{
+        .corpus = &.{
+            corpus.seed(&.{ .{ .slice = "abcdefg\nh" }, .{ .int = 6 }, .{ .int = 7 }, .{ .int = 4 }, .{ .int = 1 } }),
+            corpus.seed(&.{ .{ .slice = "x\xf0\x9f\x8c\x8dy" }, .{ .int = 3 }, .{ .int = 5 }, .{ .int = 4 }, .{ .int = 2 } }),
+            corpus.sliceSeed(""),
+        },
+    });
+}

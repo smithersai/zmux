@@ -483,8 +483,8 @@ lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axi
 
 | Gate | Command | What it checks |
 | --- | --- | --- |
-| Lean | `cd verify/lean && lake build` | Ring and session invariants, CSI recovery, frame length limits, descriptor close and process reaping. |
-| Differential oracle | `python3 verify/oracle/check.py` after the Lean build | Zig and Lean agreed on the start index, retained length and stream offsets across 4,096 deterministic append traces in Cloudflare. |
+| Lean | `cd verify/lean && lake build` | Ring and session invariants, CSI recovery, frame length limits, descriptor close and process reaping. The [ring model](verify/lean/Zmux/RingData.lean) and [span proofs](verify/lean/Zmux/Spans.lean) show that every copied tail byte matches its stream position for any sequence of appends. |
+| Differential oracle | `python3 verify/oracle/check.py` after the Lean build | Compares Zig and Lean on 4,096 deterministic traces, including stream offsets, physical spans and every byte of a bounded tail. |
 | SMT | `python3 verify/smt/run_smt_suite.py --check` | Checks production source pins, satisfiable hypotheses and absence of counterexamples for each arithmetic model. |
 | Resource inventory | `zig build check-memory-audit` | Checks every Zig source digest against the [ownership inventory](MEMORY.md). |
 | Tests and fuzzing | `zig build test`, `zig build fuzz --fuzz=25K`, `zig build fuzz-live --fuzz=200` | Unit and integration suites, allocation failures, concurrent accounting, live PTYs and UNIX sockets. |
