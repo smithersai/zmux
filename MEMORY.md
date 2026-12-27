@@ -98,7 +98,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/pty/env.zig` | alloc×1, allocPrint×1, allocPrintSentinel×1, allocSentinel×2, append×4, deinit×21, ensureTotalCapacity×1, free×2 | `62e5406ed65ff303be344fc3065e8e0f2b8e0be1a2e4c99a3bc6fd74ba4e0e21` |
 | `src/pty/proc.zig` | appendSlice×1, close×2, deinit×1, kill×2, spawn×1, toOwnedSlice×1 | `1593d258e716d8646e1b56dc17f055136b19207c8aec437319561fefdd8b1fb3` |
 | `src/pty/session.zig` | alloc×1, close×9, free×3, join×1, pipeCloexec×2, resize×2, spawn×7 | `1d60c36699940dab53d87fcabd43b7079f13cfd92f972a99495b9753961b4f6b` |
-| `src/pty/signal.zig` | close×4, free×1, kill×14, spawn×9 | `5c0e56296a8260ca1f9a39004d321dd21a7a3fb87bacef46b55f9ae73065ac85` |
+| `src/pty/signal.zig` | close×4, free×2, kill×14, spawn×9 | `83d25067eb608ca349116cf85a1d1535a0b4852916e4ec9133200970dda93947` |
 | `src/pty/spawn.zig` | close×17, deinit×2, dup2×4, fork×1, free×11, join×2, kill×1, pipe×1, pipeCloexec×2, spawn×7, unixStreamSocket×1, waitpid×3 | `59452dbaed8a990b0cad57068532717ae4c8cbf32d65b4a522ede7deaa4ea849` |
 | `src/pty.zig` | deinit×1, spawn×1 | `cbcf515476711ea5ed50e566e114d35bdfe593f326abf81269ec4f691aec2a58` |
 | `src/reactor/epoll.zig` | close×8, deinit×3, ensureUnusedCapacity×3, epoll_create1×1, eventfd×1, pidfd_open×1 | `53c07da7f98eea62d2132f9f46f3c2085e0fa3350a815a296de39d6e137e3f10` |
