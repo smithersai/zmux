@@ -88,7 +88,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/native/session.zig` | close×8, create×2, deinit×11, destroy×5, dupe×5, free×19, join×1, kill×1, pipeCloexec×1, spawn×2, waitpid×1 | `3c353ff5340da5eb971d469b4f52475a7c56a0b1b773542555dbc530259148b2` |
 | `src/native/vt_bridge.zig` | create×2, deinit×4, destroy×2, free×7, initCapacity×1, toOwnedSlice×1 | `dae9c386cac4dfd49733eec7fd5aca272f6653724ef5ca4fee6d284e7dde18da` |
 | `src/native/wait.zig` | alloc×2, allocPrint×1, create×4, deinit×11, destroy×4, dupe×4, free×10 | `eeae3ea1ea0a1d1c10d302866eaeb5f4f3b74c9a5042548c72ff2a67737daeb0` |
-| `src/native.zig` | deinit×9, destroy×9, free×3, kill×1, waitpid×1 | `bac8a3acd61804eaf2f5760ad83bef13dc47727128c83124eeb8b4c2167fe0f6` |
+| `src/native.zig` | deinit×9, destroy×9, free×3, kill×1, waitpid×1 | `aba2ec080ea3806cc7576c19f7dc824557e3b2fbcb6ce8a323f90b207bce806c` |
 | `src/protocol/errors.zig` | deinit×2, free×1, toOwnedSlice×1 | `bb7c16cb992d28b04674cdf068a36be73a96a7fad0d513e0f710e9c35003aa38` |
 | `src/protocol/frames.zig` | alloc×3, deinit×3, free×1, initCapacity×2 | `bdb6c8b012c77c04406d9178a85324225d16f323a1198270e51819b143f59966` |
 | `src/protocol/request.zig` | allocPrint×1, append×2, appendSlice×6, deinit×19, dupe×3, free×6, idJsonAlloc×1, nestedRequestAlloc×2, toOwnedSlice×2 | `1b9e040c84ea7db22cd5ab016ebad36e40a5686495dbbf0b70038fa13309e563` |
