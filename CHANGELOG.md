@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3] - 2026-12-27
+
+- Keep exit codes and terminating signals mutually exclusive when Linux reports an ambiguous wait status.
+- Preserve Python pane output and recover cleanly after reconnects.
+- Follow pane switches and drain received frames before closing the Effect client.
+- Preserve TypeScript attach and server-sent event output and finish pending waits on disconnect.
+
 ## [0.5.2] - 2026-12-26
 
 - Forward termination signals to the native process even when it reports readiness immediately.
