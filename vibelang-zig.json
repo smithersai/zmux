@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "forms": {
+    "rpcCode": {
+      "fields": {
+        "name": "id",
+        "value": "i32"
+      },
+      "key": "name",
+      "emit": "    pub const $name = $value;\n"
+    },
+    "kind": {
+      "fields": {
+        "name": "id"
+      },
+      "key": "name",
+      "emit": "    $name,\n"
+    },
+    "errorCase": {
+      "fields": {
+        "name": "id",
+        "code": "i32",
+        "kind": "ref:kind"
+      },
+      "key": "name",
+      "emit": "        .{ .err = error.$name, .code = $code, .kind = .$kind },\n"
+    }
+  },
+  "regions": [
+    {
+      "form": "rpcCode",
+      "file": "src/protocol/errors.zig",
+      "start": 14,
+      "lines": 6,
+      "source": "vibelang-zig/rpcCode.vzig"
+    },
+    {
+      "form": "kind",
+      "file": "src/protocol/errors.zig",
+      "start": 24,
+      "lines": 11,
+      "source": "vibelang-zig/kind.vzig"
+    },
+    {
+      "form": "errorCase",
+      "file": "src/protocol/errors.zig",
+      "start": 98,
+      "lines": 37,
+      "source": "vibelang-zig/errorCase.vzig"
+    }
+  ]
+}

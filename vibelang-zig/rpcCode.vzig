@@ -1,0 +1,6 @@
+rpcCode parse_error -32700
+rpcCode invalid_request -32600
+rpcCode method_not_found -32601
+rpcCode invalid_params -32602
+rpcCode internal_error -32603
+rpcCode session_error -32000

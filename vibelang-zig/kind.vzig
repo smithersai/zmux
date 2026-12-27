@@ -1,0 +1,11 @@
+kind parse
+kind invalid_request
+kind method_not_found
+kind invalid_params
+kind not_found
+kind terminated
+kind conflict
+kind limit
+kind spawn_failed
+kind io
+kind internal
