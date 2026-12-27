@@ -116,6 +116,8 @@ test("download failures report HTTP status and the default or mirror URL", async
   for (const [env, base] of [
     [{}, "https://github.com/smithersai/zmux/releases/download/v1.2.3"],
     [{ ZMUX_RELEASE_BASE_URL: "https://mirror.example/zmux/" }, "https://mirror.example/zmux"],
+    [{ ZMUX_RELEASE_BASE_URL: "" }, "https://github.com/smithersai/zmux/releases/download/v1.2.3"],
+    [{ ZMUX_RELEASE_BASE_URL: "  " }, "https://github.com/smithersai/zmux/releases/download/v1.2.3"],
   ]) {
     await assert.rejects(
       ensureBinary({ version: "v1.2.3", cacheDir, env, platform: "linux", arch: "x64", fetchImpl }),

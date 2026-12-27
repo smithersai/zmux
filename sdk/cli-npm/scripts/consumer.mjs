@@ -59,7 +59,7 @@ function sandbox(t) {
     PATH: at("tools"), HOME: at("home"), TMPDIR: at("tmp"),
     ZMUX_CACHE_DIR: at("cache root"), ZMUX_RELEASE_BASE_URL: "http://127.0.0.1:1",
   };
-  return { at, native, archive, env, cached: at("cache root", "bin", VERSION) };
+  return { at, script, native, archive, env, cached: at("cache root", "bin", VERSION) };
 }
 
 function run(args, { env, cwd, input } = {}) {
@@ -159,6 +159,70 @@ test("skips its installed .bin entry and unusable PATH candidates", LIMIT, async
   box.native(box.at("good", "zmux"), "good");
   const PATH = [path.dirname(BIN), box.at("directory"), box.at("plain"), box.at("good")].join(path.delimiter);
   assert.equal(report(await run([], { env: { ...box.env, PATH } })).label, "good");
+});
+
+test("falls past package-manager shims to a native binary or the cache", LIMIT, async (t) => {
+  const box = sandbox(t);
+  box.script(box.at("shim", "zmux"), `[ -z "$VISITED_SHIM" ] || exit 45
+export VISITED_SHIM=1
+exec ${quote(process.execPath)} ${quote(BIN)} "$@"`);
+  box.native(path.join(box.cached, "zmux"), "cache");
+  box.native(box.at("good", "zmux"), "good");
+  const PATH = [box.at("shim"), box.env.PATH].join(path.delimiter);
+  assert.equal(report(await run([], { env: { ...box.env, PATH } })).label, "cache");
+  assert.equal(report(await run([], { env: { ...box.env, PATH: `${PATH}${path.delimiter}${box.at("good")}` } })).label, "good");
+});
+
+test("installed copies on PATH do not relaunch each other", LIMIT, async (t) => {
+  const box = sandbox(t);
+  box.script(box.at("tools", "node"), `[ -z "$VISITED_NODE" ] || exit 46
+export VISITED_NODE=1
+exec ${quote(process.execPath)} "$@"`);
+  fs.cpSync(path.join(MODULES, "@smithers/zmux-cli"), box.at("copy"), { recursive: true });
+  fs.chmodSync(box.at("copy", "bin", "zmux.mjs"), 0o755);
+  fs.mkdirSync(box.at("other"));
+  fs.symlinkSync(box.at("copy", "bin", "zmux.mjs"), box.at("other", "zmux"));
+  box.native(path.join(box.cached, "zmux"), "cache");
+  const PATH = [path.dirname(BIN), box.at("other"), box.env.PATH].join(path.delimiter);
+  assert.equal(report(await run([], { env: { ...box.env, PATH } })).label, "cache");
+});
+
+test("a command run by the native binary can still select it from PATH", LIMIT, async (t) => {
+  const box = sandbox(t);
+  const native = box.native(box.at("native"), "path");
+  box.script(box.at("path", "zmux"), `if [ "$1" = nested ]; then
+  ${quote(process.execPath)} ${quote(BIN)} inner
+  exit $?
+fi
+exec ${quote(native)} "$@"`);
+  const result = report(await run(["nested"], { env: { ...box.env, PATH: box.at("path") } }));
+  assert.deepEqual([result.label, result.args], ["path", ["inner"]]);
+});
+
+test("runs the validated file for bare and relative paths", LIMIT, async (t) => {
+  const box = sandbox(t);
+  box.native(box.at("work", "my-zmux"), "override");
+  box.native(box.at("work", "zmux"), "path");
+  box.native(box.at("decoy", "my-zmux"), "decoy");
+  const cwd = box.at("work");
+  const override = { ...box.env, PATH: box.at("decoy"), ZMUX_BIN: "my-zmux" };
+  assert.equal(report(await run([], { env: override, cwd })).label, "override");
+  const relative = { ...box.env, PATH: [".", box.at("decoy")].join(path.delimiter) };
+  assert.equal(report(await run([], { env: relative, cwd })).label, "path");
+});
+
+test("a failed helper install is retried on the next run", LIMIT, async (t) => {
+  const box = sandbox(t);
+  const names = ["zmux", "zmuxd", "zmux-connect"];
+  const name = `zmux-${TARGET}`, body = box.archive(name, names);
+  const files = new Map([["SHA256SUMS", `${sha256(body)}  ${name}.tar.gz\n`], [`${name}.tar.gz`, body]]);
+  const env = { ...box.env, ZMUX_RELEASE_BASE_URL: (await serve(t, files)).url };
+  fs.mkdirSync(path.join(box.cached, "zmuxd"), { recursive: true });
+  assert.equal((await run([], { env })).code, 1);
+  assert.equal(fs.existsSync(path.join(box.cached, "zmux")), false);
+  fs.rmdirSync(path.join(box.cached, "zmuxd"));
+  assert.equal(report(await run([], { env })).label, "release-zmux");
+  assert.deepEqual(fs.readdirSync(box.cached).sort(), [...names].sort());
 });
 
 test("selects HOME cache entries by package version or ZMUX_VERSION", LIMIT, async (t) => {

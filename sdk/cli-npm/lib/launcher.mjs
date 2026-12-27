@@ -23,6 +23,8 @@ export const PACKAGE_VERSION = JSON.parse(
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+// Internal: tells a relaunched launcher which PATH entries were already tried.
+const LAUNCHER_ENV = "ZMUX_CLI_LAUNCHER";
 
 /**
  * Resolve Node `process.platform` + `process.arch` to a zmux release target.
@@ -152,7 +154,7 @@ export function findOnPath(
     if (!isExecutableFile(candidate)) continue;
     const real = safeRealpath(candidate);
     if (excluded.has(real)) continue;
-    return candidate;
+    return path.resolve(candidate);
   }
   return null;
 }
@@ -224,7 +226,7 @@ export async function ensureBinary({
     if (!isExecutableFile(override)) {
       throw new Error(`ZMUX_BIN is not an executable file: ${override}`);
     }
-    return { binaryPath: override, source: "env" };
+    return { binaryPath: path.resolve(override), source: "env" };
   }
 
   if (!skipPathLookup) {
@@ -253,8 +255,8 @@ export async function ensureBinary({
 
   const resolvedBaseUrl = (
     baseUrl ??
-    env?.ZMUX_RELEASE_BASE_URL ??
-    `https://github.com/${repo}/releases/download/v${cleanVersion}`
+    (env?.ZMUX_RELEASE_BASE_URL?.trim() ||
+      `https://github.com/${repo}/releases/download/v${cleanVersion}`)
   ).replace(/\/+$/, "");
 
   const sumsBuf = await fetchBuffer(`${resolvedBaseUrl}/SHA256SUMS`, fetchImpl);
@@ -318,7 +320,9 @@ export async function ensureBinary({
       );
     }
 
-    for (const name of extractedBins) {
+    // The cache check looks only for binaryName, so install it last.
+    const installOrder = [...extractedBins.filter((name) => name !== binaryName), binaryName];
+    for (const name of installOrder) {
       installFileAtomic(path.join(extractDir, name), resolvedCacheDir, name);
     }
 
@@ -399,6 +403,20 @@ export function spawnBinary(
   });
 }
 
+function inheritedLauncherPaths(marker) {
+  if (!marker) return [];
+  try {
+    const { parent, paths } = JSON.parse(marker);
+    // Shims exec Node, so a relaunch is a direct child. Commands run later inside
+    // a zmux session also inherit the marker, but have a different parent.
+    return parent === process.ppid && Array.isArray(paths)
+      ? paths.filter((entry) => typeof entry === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Resolve/download `zmux` and execute it with `argv`.
  * @param {string[]} [argv]
@@ -407,10 +425,18 @@ export function spawnBinary(
  */
 export async function runCli(argv = process.argv.slice(2), options = {}) {
   const { stdio = "inherit", ...ensureOpts } = options;
-  const resolved = await ensureBinary(ensureOpts);
-  const result = await spawnBinary(resolved.binaryPath, argv, {
-    env: ensureOpts.env ?? process.env,
-    stdio,
-  });
+  const { [LAUNCHER_ENV]: marker, ...env } = ensureOpts.env ?? process.env;
+  const selfRealPaths = [
+    ...(ensureOpts.selfRealPaths ?? []),
+    ...inheritedLauncherPaths(marker),
+  ];
+  const resolved = await ensureBinary({ ...ensureOpts, env, selfRealPaths });
+  if (resolved.source === "path") {
+    env[LAUNCHER_ENV] = JSON.stringify({
+      parent: process.pid,
+      paths: [...selfRealPaths, resolved.binaryPath],
+    });
+  }
+  const result = await spawnBinary(resolved.binaryPath, argv, { env, stdio });
   return result.exitCode;
 }

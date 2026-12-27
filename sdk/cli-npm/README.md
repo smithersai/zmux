@@ -45,7 +45,7 @@ Any sibling `zmuxd` and `zmux-connect` binaries inside the verified tarball are 
 - `ZMUX_BIN`: Override the path to the native `zmux` binary
 - `ZMUX_CACHE_DIR`: Override the cache root directory (defaults to `~/.cache/zmux`)
 - `ZMUX_VERSION`: Select the cached or downloaded release (defaults to the launcher package version). An explicit binary or a binary on `PATH` still wins.
-- `ZMUX_RELEASE_BASE_URL`: Set the directory URL containing `SHA256SUMS` and the release archives, for example on an internal mirror.
+- `ZMUX_RELEASE_BASE_URL`: Set the directory URL containing `SHA256SUMS` and the release archives, for example on an internal mirror. A blank value uses GitHub Releases.
 
 The JavaScript API uses the environment passed to `ensureBinary`. An explicit `version` takes precedence over `env.ZMUX_VERSION`, followed by the launcher package version. Omit `env` to use the current process environment.
 
