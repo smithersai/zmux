@@ -126,7 +126,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/server/rpc_session.zig` | alloc×3, appendSlice×1, deinit×11, dupe×2, free×12 | `dcf39f218537f35cf40b447cfdfe6d2ce58d789c013494a3a7f4e4ad3f388713` |
 | `src/server/socket_bind.zig` | close×7, deinit×5, free×9, join×2, unixStreamSocket×1 | `01ec58aa560b4ba0b2348acf425c5f7f1593ee63e08d51c87cdf071429609313` |
 | `src/server/socket_dir.zig` | close×6, deinit×4, free×16, join×8, openat×1 | `80bca616c0146db21e0c32fb410eb9e6069fc0d59c53714263fc1401a229c4d6` |
-| `src/server/socket_io.zig` | alloc×1, close×6, free×1, join×1, socketPair×3, spawn×1 | `7edd11bb53a194fd1c4c3343f657261bebab11154c9e9c9c384320810f86dcfd` |
+| `src/server/socket_io.zig` | alloc×1, close×6, free×1, join×1, socketPair×3, spawn×1 | `1339ed705b6c8f645fa3d1a47d00d47204bf0d514d092f0fe64eb0dcf8a25228` |
 | `src/server/startup.zig` | close×7, deinit×2, dupe×1, free×11, open×1, readFileAlloc×1, unixStreamSocket×1 | `6f5c40c31177d9a838f1c85ddfc7404286eed22a1f5e41007915b030cdfe6ac7` |
 | `src/server/test_support.zig` | alloc×1, allocPrint×2, append×1, close×10, create×1, deinit×3, free×5, join×1, socketPair×2, spawn×1, toOwnedSlice×1, unixStreamSocket×1 | `42feacea38f3b2c1466f3b4c25d4a8c93dd1c5a983bcec36286a60f830c52712` |
 | `src/server.zig` | close×6, deinit×4, free×3 | `7e43660bbcc08bb8f87df45f2c3b44ccbaaa12c63b1e9512d560e069dc883a89` |
