@@ -186,10 +186,29 @@ class AttachedPane:
         if idle_ms is not None and idle_ms < 0:
             raise ValueError("idle_ms must be non-negative")
 
+        accumulated = bytearray()
+        try:
+            return self._wait_for(
+                accumulated, pattern=pattern, exit=exit, idle_ms=idle_ms, timeout=timeout
+            )
+        except ZmuxTimeoutError:
+            # No result carries these bytes, so leave them for the next reader.
+            if accumulated:
+                self._pending_chunks.appendleft(bytes(accumulated))
+            raise
+
+    def _wait_for(
+        self,
+        accumulated: bytearray,
+        *,
+        pattern: PatternLike | None,
+        exit: bool,
+        idle_ms: int | None,
+        timeout: float | None,
+    ) -> WaitResult:
         started = time.monotonic()
         deadline = None if timeout is None else started + timeout
         idle_sec = None if idle_ms is None else idle_ms / 1000.0
-        accumulated = bytearray()
         last_activity = started
 
         def _elapsed_ms() -> int:
@@ -527,6 +546,10 @@ class ZmuxClient:
             verify_peer_uid=self._verify_peer_uid,
         )
         self._decoder = FrameDecoder(max_frame_bytes=self._max_frame_bytes)
+        for pane in self._attached_panes:
+            if not pane.detached:
+                pane.detached = True
+                pane.detach_reason = "connection_closed"
         self._attached_panes.clear()
 
     @property

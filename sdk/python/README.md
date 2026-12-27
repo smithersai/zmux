@@ -89,6 +89,10 @@ The async example prints `Matched: HELLO_ASYNC`. Both examples detach from the p
 
 `pane.wait_for(pattern="READY", timeout=5.0)` waits locally on the attached stream for up to five **seconds**. If the deadline expires, it raises `ZmuxTimeoutError`. A pane that exits first can return `matched=False`.
 
+If a wait times out, you can read the unmatched output or wait for another pattern. Cancelling an async wait also preserves the output.
+
+Use `client.send(pane_id, data=b"ls", enter=True)` to send raw bytes followed by a carriage return.
+
 For a server-side wait or command, use `client.wait_pane(pane_id, exit=True)` or `client.exec_pane(pane_id, "pwd")`. Both clients accept `timeout_ms` in **milliseconds**. The daemon defaults to 30 seconds. The SDK gives the daemon five extra seconds to reply and keeps at least the configured client timeout.
 
 | `timeout_ms` | Daemon limit | RPC limit with a 10-second client timeout |
@@ -106,6 +110,8 @@ async with await client.attach(pane_id) as pane:
     async for chunk in pane.output():
         print(chunk.decode("utf-8", errors="replace"), end="", flush=True)
 ```
+
+If several panes share a closed connection, reconnecting one pane reopens the client. Other panes return any buffered output and then report end of stream until you call `reconnect()` on each of them.
 
 ## Socket path resolution
 
@@ -129,6 +135,8 @@ All SDK exceptions inherit from `ZmuxError`:
 - `ZmuxTimeoutError` for connect, RPC, read, and `wait_for` timeouts
 - `ZmuxProtocolError` for malformed JSON frames or frames exceeding the 16 MiB cap
 - `ZmuxSocketPathError` for invalid or over-long socket paths
+
+Exceptions raised by async client notification callbacks go to the event loop's exception handler. The connection stays open.
 
 ## Running tests
 

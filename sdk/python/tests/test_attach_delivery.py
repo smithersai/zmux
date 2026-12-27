@@ -9,7 +9,7 @@ import socket
 import unittest
 from collections import deque
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from zmux import AsyncZmuxClient, ZmuxClient, ZmuxRpcError, ZmuxTimeoutError
 
@@ -130,6 +130,27 @@ def _async_client(*exchanges: Exchange) -> AsyncZmuxClient:
 
 
 class SyncAttachDeliveryTests(unittest.TestCase):
+    def test_timed_out_wait_preserves_unmatched_output(self) -> None:
+        with _sync_client(CLEAN_ATTACH) as client:
+            pane = client.attach(PANE_ID)
+            with self.assertRaises(ZmuxTimeoutError):
+                pane.wait_for(pattern="NEVER", timeout=0)
+            self.assertEqual(pane.wait_for(pattern="old", timeout=0).match, "old")
+            self.assertEqual(pane.read_output(timeout=0), b"\n")
+
+    def test_reopening_socket_ends_other_attachments(self) -> None:
+        with _sync_client(CLEAN_ATTACH, CLEAN_ATTACH) as client:
+            first = client.attach(PANE_ID)
+            second = client.attach(PANE_ID)
+            client.close()
+            with _sync_client(CLEAN_ATTACH, CLEAN_ATTACH) as replacement:
+                with patch.object(ZmuxClient, "_open_socket", return_value=replacement._sock):
+                    first.reconnect()
+                self.assertEqual(second.read_output(timeout=0), REPLAY)
+                self.assertIsNone(second.read_output(timeout=0))
+                second.reconnect()
+                self.assertFalse(second.detached)
+
     def test_output_and_exit_in_attach_reply_read(self) -> None:
         with _sync_client(ATTACH_BURST) as client:
             events = []

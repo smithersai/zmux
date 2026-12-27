@@ -203,10 +203,30 @@ class AsyncAttachedPane:
         if idle_ms is not None and idle_ms < 0:
             raise ValueError("idle_ms must be non-negative")
 
+        accumulated = bytearray()
+        try:
+            return await self._wait_for(
+                accumulated, pattern=pattern, exit=exit, idle_ms=idle_ms, timeout=timeout
+            )
+        except (ZmuxTimeoutError, asyncio.CancelledError):
+            # No result carries these bytes, so leave them for the next reader.
+            if accumulated:
+                self._pending_chunks.appendleft(bytes(accumulated))
+                self._wakeup.set()
+            raise
+
+    async def _wait_for(
+        self,
+        accumulated: bytearray,
+        *,
+        pattern: PatternLike | None,
+        exit: bool,
+        idle_ms: int | None,
+        timeout: float | None,
+    ) -> WaitResult:
         started = time.monotonic()
         deadline = None if timeout is None else started + timeout
         idle_sec = None if idle_ms is None else idle_ms / 1000.0
-        accumulated = bytearray()
         last_activity = started
 
         def _elapsed_ms() -> int:
@@ -554,6 +574,12 @@ class AsyncZmuxClient:
         self._reader = reader
         self._writer = writer
         self._decoder = FrameDecoder(max_frame_bytes=self._max_frame_bytes)
+        for pane in self._attached_panes:
+            # These attachments ended with the old socket. reconnect() clears this state.
+            if not pane.detached:
+                pane.detached = True
+                pane.detach_reason = "connection_closed"
+            pane._notify_closed()
         self._attached_panes.clear()
         self._closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -621,6 +647,8 @@ class AsyncZmuxClient:
 
     async def notifications(self) -> AsyncIterator[Notification]:
         """Async iterate over all server notifications arriving on this connection."""
+        if self.is_closed:
+            return
         queue: asyncio.Queue[Notification | None] = asyncio.Queue()
         self._notification_queues.append(queue)
         try:
@@ -681,7 +709,13 @@ class AsyncZmuxClient:
             for queue in list(self._notification_queues):
                 queue.put_nowait(event)
             for listener in list(self._listeners):
-                result = listener(event)
+                try:
+                    result = listener(event)
+                except Exception as exc:
+                    asyncio.get_running_loop().call_exception_handler(
+                        {"message": "zmux notification callback failed", "exception": exc}
+                    )
+                    continue
                 if asyncio.iscoroutine(result):
                     asyncio.create_task(result)
             return

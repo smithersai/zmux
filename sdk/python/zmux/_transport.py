@@ -204,8 +204,7 @@ def build_send_params(
     """Build parameter dict for `session.send`."""
     params: dict[str, Any] = {"sessionId": target}
     if data is not None:
-        params["dataBase64"] = base64.b64encode(data).decode("ascii")
-        return params
+        text = data
     if isinstance(text, (bytes, bytearray, memoryview)):
         raw = bytes(text)
         if enter:
@@ -259,6 +258,25 @@ def long_poll_timeout(default_timeout: float, timeout_ms: int | None) -> float:
     return max(default_timeout, (server_ms / 1000.0) + 5.0)
 
 
+def _byte_offset(buffer: bytes, text: str, char_end: int) -> int:
+    """Map an index in `text`, which is `buffer` decoded with replacement, to a byte offset."""
+    # Re-encoding U+FFFD would count three bytes even for one invalid byte.
+    offset = start = 0
+    for replacement in re.finditer("\ufffd", text[:char_end]):
+        offset += len(text[start : replacement.start()].encode("utf-8"))
+        start = replacement.end()
+        if buffer.startswith(b"\xef\xbf\xbd", offset):
+            offset += 3
+        else:
+            # Ask the same decoder how many source bytes formed the invalid sequence.
+            try:
+                buffer[offset : offset + 4].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                offset += exc.end
+    offset += len(text[start:char_end].encode("utf-8"))
+    return offset
+
+
 def match_pattern(buffer: bytes, pattern: PatternLike) -> tuple[str, int] | None:
     """Search `buffer` for `pattern`, returning `(matched_text, end_byte_offset)` or None."""
     if isinstance(pattern, bytes):
@@ -278,8 +296,7 @@ def match_pattern(buffer: bytes, pattern: PatternLike) -> tuple[str, int] | None
         m_str = pattern.search(text)
         if m_str is None:
             return None
-        end_bytes = len(text[: m_str.end()].encode("utf-8"))
-        return (m_str.group(0), end_bytes)
+        return (m_str.group(0), _byte_offset(buffer, text, m_str.end()))
 
     needle = pattern.encode("utf-8")
     idx = buffer.find(needle)
@@ -289,5 +306,4 @@ def match_pattern(buffer: bytes, pattern: PatternLike) -> tuple[str, int] | None
     char_idx = text.find(pattern)
     if char_idx == -1:
         return None
-    end_bytes = len(text[: char_idx + len(pattern)].encode("utf-8"))
-    return (pattern, end_bytes)
+    return (pattern, _byte_offset(buffer, text, char_idx + len(pattern)))
