@@ -16,12 +16,15 @@ const textEncoder = new TextEncoder()
 export class FrameLimitError extends Error {
   readonly byteLength: number
   readonly maxFrameBytes: number
+  /** Frames completed earlier in the same `push` call, in arrival order. */
+  readonly completedFrames: ReadonlyArray<string>
 
-  constructor(byteLength: number, maxFrameBytes: number) {
+  constructor(byteLength: number, maxFrameBytes: number, completedFrames: ReadonlyArray<string> = []) {
     super(`NDJSON frame exceeds limit (${byteLength} > ${maxFrameBytes} bytes)`)
     this.name = "FrameLimitError"
     this.byteLength = byteLength
     this.maxFrameBytes = maxFrameBytes
+    this.completedFrames = completedFrames
   }
 }
 
@@ -56,7 +59,7 @@ export class NdjsonParser {
       const totalBytes = this.bufferedBytes + segment.byteLength
       if (totalBytes > this.maxFrameBytes) {
         this.reset()
-        throw new FrameLimitError(totalBytes, this.maxFrameBytes)
+        throw new FrameLimitError(totalBytes, this.maxFrameBytes, frames)
       }
 
       const combined = this.takeBufferedWith(segment, totalBytes)
@@ -78,7 +81,7 @@ export class NdjsonParser {
       const nextTotal = this.bufferedBytes + remainder.byteLength
       if (nextTotal > this.maxFrameBytes) {
         this.reset()
-        throw new FrameLimitError(nextTotal, this.maxFrameBytes)
+        throw new FrameLimitError(nextTotal, this.maxFrameBytes, frames)
       }
       const copy = new Uint8Array(remainder.byteLength)
       copy.set(remainder)
@@ -328,6 +331,12 @@ export class OutputReconciler {
     this.paneId = paneId
     this.generation = generation
     this.nextOffset = replayEndOffset
+  }
+
+  switchPane(paneId: string, generation = 0, endOffset: number | null = null): void {
+    this.paneId = paneId
+    this.generation = generation
+    this.nextOffset = endOffset
   }
 
   applyOutput(params: {

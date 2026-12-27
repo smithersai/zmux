@@ -94,6 +94,19 @@ describe("Errors", () => {
     }
   }
 
+  it.effect("keeps unsupported RPC methods as ZmuxRpcError") {
+    const byKind = mapRpcError({
+      code: -32601,
+      message: "MethodNotFound",
+      method: "pane.future",
+      data: { kind: "method_not_found" }
+    })
+    expect(byKind._tag).toBe("ZmuxRpcError")
+
+    const byCode = mapRpcError({ code: -32601, message: "Method not found" })
+    expect(byCode._tag).toBe("ZmuxRpcError")
+  }
+
   it.effect("supports exhaustive VibeLang match over ZmuxError") {
     function classify(err: ZmuxError): string {
       return match (err) {

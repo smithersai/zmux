@@ -382,6 +382,53 @@ describe("ZmuxClient (memory transport)", () => {
     }
   }
 
+  it.effect("routes local switches and reconciles remote switch replay in output-only mode") {
+    Effect.scoped {
+      const handle = ZmuxTransport.makeMemory({
+        "client.attach": () => ({
+          clientId: "c-switch", sessionId: "sess-1", windowId: "win-1", paneId: "pane-1",
+          rows: 24, cols: 80, created: false, exited: false, exitCode: null, signal: null,
+          generation: 4, replayBase64: "", replayStartOffset: 100, replayEndOffset: 100
+        }),
+        "client.switch": () => ({
+          ...sampleSnapshot,
+          clients: [{ ...sampleClientInfo, id: "c-switch", paneId: "pane-2" }]
+        }),
+        "client.detach": () => ({ ok: true }),
+        "session.send": () => ({ ok: true })
+      })
+      const clientLayer = Layer.provide(ZmuxClient.live, handle.layer)
+      provide clientLayer {
+        Effect.scoped {
+          const pane = ZmuxClient.attach("pane-1", { bufferEvents: false })
+          ZmuxClient.switchClient(pane.clientId, "alias")
+          pane.write("first")
+          handle.emit({
+            method: "pane_output",
+            params: { pane_id: "pane-2", data_base64: "YQ==", offset: 0, generation: 1 }
+          })
+          handle.emit({
+            method: "client_switched",
+            params: { client_id: "c-switch", pane_id: "pane-3", generation: 2, replayBase64: "Yg==", replayEndOffset: 1 }
+          })
+          handle.emit({
+            method: "pane_output",
+            params: { pane_id: "pane-3", data_base64: "YmM=", offset: 0, generation: 2 }
+          })
+          pane.write("second")
+          handle.emit({ method: "client_detached", params: { client_id: "c-switch", reason: "done" } })
+          const chunks = Stream.runCollect(pane.output.take(3))
+          const combined = sync((cs) => cs.map((c) => decodeUtf8(c)).join(""), chunks)
+          expect(combined).toBe("abc")
+          const reqs = handle.requests()
+          expect(reqs[0]?.params).toEqual({ paneId: "pane-1" })
+          const writes = reqs.filter((r) => r.method === "session.send")
+          expect(writes.map((r) => r.params?.sessionId)).toEqual(["pane-2", "pane-3"])
+        }
+      }
+    }
+  }
+
   it.effect("streams replay + deduplicated live pane output and detaches cleanly on scope exit") {
     Effect.scoped {
       const handle = ZmuxTransport.makeMemory({

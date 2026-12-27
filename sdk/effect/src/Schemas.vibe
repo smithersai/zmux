@@ -397,6 +397,7 @@ export schema ExecOptions {
 }
 
 export schema AttachOptions {
+  bufferEvents?: boolean
   rows?: number
   cols?: number
   createIfMissing?: SessionCreateOptions
