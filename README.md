@@ -255,6 +255,8 @@ zmux record build start --out session.cast
 zmux doctor --json
 ```
 
+`zmux doctor --json` checks the configured socket without starting a daemon. A valid ping sets `daemonProbe` to `ok`. If you see `rejected`, close idle clients and retry. See the [probe outcomes](docs/agents.md#interpreting-daemonprobe) for other connection failures.
+
 ### Built-in MCP server for coding agents
 
 Register the native binary directly with Claude Code, Codex, Cursor, Antigravity, or any stdio MCP host (zero Node/Python runtime required, or use `bunx @smithers/zmux-cli mcp` for zero-install):
@@ -322,7 +324,7 @@ To connect programmatically without an SDK, speak newline-delimited JSON-RPC 2.0
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"daemon.ping"}' \
   | nc -U "$HOME/.smithers/sessions.sock"
-# {"jsonrpc":"2.0","id":1,"result":{"version":"0.5.3","pid":12345,"socketPath":"/home/user/.smithers/sessions.sock","sessions":0,"panes":0}}
+# {"jsonrpc":"2.0","id":1,"result":{"version":"0.5.3","pid":12345,"socketPath":"/home/user/.smithers/sessions.sock","sessions":0,"panes":0,"livePanes":0,"connections":1,"droppedEvents":0,"rejectedConnections":0}}
 ```
 
 The socket protocol is one JSON document per physical line terminated by `\n`. Do not split one request across multiple lines. The daemon disconnects clients that do not complete their first frame within 10 seconds of connecting or do not complete a started frame within 30 seconds.

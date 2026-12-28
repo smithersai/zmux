@@ -44,7 +44,7 @@ pub fn snapshotConnections(self: *Server, pane_filter: ?[]const u8) !Snapshot {
     var count: usize = 0;
     for (self.connections.items) |connection| {
         if (pane_filter) |pane_id| {
-            if (!connection.wantsPaneOutput(pane_id)) continue;
+            if (connection.isClosed() or !connection.wantsPaneOutput(pane_id)) continue;
         }
         slots[count] = connection.retain();
         count += 1;
@@ -96,11 +96,31 @@ pub fn deliver(self: *Server, connection: *ClientConnection, payload: *Payload) 
     };
 }
 
+const PreparationStage = enum {
+    control_json,
+    control_payload,
+    control_snapshot,
+    pane_snapshot,
+    pane_base64,
+    pane_json,
+    pane_metadata,
+    pane_payload,
+    direct_json,
+    direct_payload,
+};
+
+// Count once before fan-out, regardless of listener count.
+fn preparationFailed(self: *Server, stage: PreparationStage, err: anyerror) void {
+    _ = self.dropped_events.fetchAdd(1, .monotonic);
+    log.warnRateLimited("event_preparation_failed", &preparation_limiter, .{ .stage = stage, .err = err });
+}
+
 /// Lifecycle notification: delivered to every connection.
 pub fn broadcastNotification(self: *Server, method: []const u8, params: anytype) void {
     // Skip serialization entirely when nobody can receive it.
     if (self.connected_clients.load(.acquire) == 0) return;
-    const bytes = protocol.notification(self.allocator, method, params) catch return;
+    const bytes = protocol.notification(self.allocator, method, params) catch |err|
+        return preparationFailed(self, .control_json, err);
     self.broadcastControl(bytes);
 }
 
@@ -117,13 +137,17 @@ pub fn broadcastControl(self: *Server, bytes: []u8) void {
         return;
     }
     assert(bytes.len <= max_event_bytes);
-    const payload = Payload.create(self.allocator, bytes, null) catch {
+    if (self.connected_clients.load(.acquire) == 0) {
         self.allocator.free(bytes);
         return;
+    }
+    const payload = Payload.create(self.allocator, bytes, null) catch |err| {
+        self.allocator.free(bytes);
+        return preparationFailed(self, .control_payload, err);
     };
     defer payload.release();
 
-    var targets = self.snapshotConnections(null) catch return;
+    var targets = self.snapshotConnections(null) catch |err| return preparationFailed(self, .control_snapshot, err);
     defer self.releaseSnapshot(&targets);
     for (targets.items()) |connection| self.deliver(connection, payload);
 }
@@ -132,31 +156,33 @@ pub fn broadcastControl(self: *Server, bytes: []u8) void {
 /// subscribed to it. With no such connection nothing is serialized.
 pub fn broadcastPaneOutput(self: *Server, params: native_mod.PaneOutputEvent) void {
     if (self.connected_clients.load(.acquire) == 0) return;
-    var targets = self.snapshotConnections(params.pane_id) catch return;
+    var targets = self.snapshotConnections(params.pane_id) catch |err|
+        return preparationFailed(self, .pane_snapshot, err);
     defer self.releaseSnapshot(&targets);
     if (targets.len == 0) return;
 
-    const encoded = base64Encode(self.allocator, params.data) catch return;
+    const encoded = base64Encode(self.allocator, params.data) catch |err|
+        return preparationFailed(self, .pane_base64, err);
     defer self.allocator.free(encoded);
     const bytes = protocol.notification(self.allocator, protocol.pane_output_method, protocol.PaneOutputParams{
         .pane_id = params.pane_id,
         .data_base64 = encoded,
         .offset = params.offset,
         .generation = params.generation,
-    }) catch return;
-    const pane_id = self.allocator.dupe(u8, params.pane_id) catch {
+    }) catch |err| return preparationFailed(self, .pane_json, err);
+    const pane_id = self.allocator.dupe(u8, params.pane_id) catch |err| {
         self.allocator.free(bytes);
-        return;
+        return preparationFailed(self, .pane_metadata, err);
     };
     const payload = Payload.create(self.allocator, bytes, .{
         .pane_id = pane_id,
         .data_len = params.data.len,
         .end_offset = params.offset + params.data.len,
         .generation = params.generation,
-    }) catch {
+    }) catch |err| {
         self.allocator.free(pane_id);
         self.allocator.free(bytes);
-        return;
+        return preparationFailed(self, .pane_payload, err);
     };
     defer payload.release();
 
@@ -229,19 +255,84 @@ pub fn notifyClientDetached(self: *Server, owner: *ClientConnection, client_id: 
 /// Queue one notification on a single connection.
 pub fn notifyConnection(self: *Server, connection: *ClientConnection, method: []const u8, params: anytype) void {
     assert(method.len > 0);
-    const bytes = protocol.notification(self.allocator, method, params) catch return;
+    if (connection.isClosed()) return;
+    const bytes = protocol.notification(self.allocator, method, params) catch |err|
+        return preparationFailed(self, .direct_json, err);
     assert(bytes.len > method.len);
-    const payload = Payload.create(self.allocator, bytes, null) catch {
+    const payload = Payload.create(self.allocator, bytes, null) catch |err| {
         self.allocator.free(bytes);
-        return;
+        return preparationFailed(self, .direct_payload, err);
     };
     defer payload.release();
     self.deliver(connection, payload);
 }
 
+var preparation_limiter: log.RateLimiter = .{ .interval_ms = 1000 };
+
 var backlog_limiter: log.RateLimiter = .{ .interval_ms = 1000 };
 
 var event_dropped_limiter: log.RateLimiter = .{ .interval_ms = 1000 };
+
+test "failed notification preparation counts once and preserves delivery" {
+    if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
+
+    var server = try fuzz_hooks.initInMemoryServer(std.testing.allocator, test_io);
+    defer fuzz_hooks.deinitInMemoryServer(&server);
+    const allocator = server.allocator;
+    const bell = protocol.PaneBellParams{ .pane_id = "p", .last_bell_ms = 1 };
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    {
+        server.allocator = failing.allocator();
+        defer server.allocator = allocator;
+        server.broadcastNotification(protocol.pane_bell_method, bell);
+        emitOutput(&server, "p", "x", 0);
+    }
+    var first = try QueueProbe.init(&server);
+    defer first.deinit();
+    var second = try QueueProbe.init(&server);
+    defer second.deinit();
+    {
+        server.allocator = failing.allocator();
+        defer server.allocator = allocator;
+        emitOutput(&server, "p", "x", 0);
+    }
+    try std.testing.expectEqual(@as(u64, 0), server.dropped_events.load(.monotonic));
+    try first.connection.setSubscriptions(true, &.{});
+    try second.connection.setSubscriptions(true, &.{});
+
+    // JSON and payload for all three, plus base64 and metadata for output.
+    const Kind = enum { control, direct, output };
+    var lost: u64 = 0;
+    for ([_]Kind{ .control, .direct, .output }) |kind| {
+        const attempts: usize = if (kind == .output) 4 else 2;
+        for (0..attempts) |index| {
+            failing = .init(allocator, .{ .fail_index = index });
+            server.allocator = failing.allocator();
+            defer server.allocator = allocator;
+            switch (kind) {
+                .control => server.broadcastNotification(protocol.pane_bell_method, bell),
+                .direct => server.notifyClientDetached(first.connection, "c", "closed"),
+                .output => emitOutput(&server, "p", "x", 0),
+            }
+            lost += 1;
+            try std.testing.expectEqual(lost, server.dropped_events.load(.monotonic));
+        }
+    }
+    try first.expectEmpty();
+    try second.expectEmpty();
+    server.broadcastNotification(protocol.pane_bell_method, bell);
+    server.notifyClientDetached(first.connection, "c", "closed");
+    emitOutput(&server, "p", "x", 1);
+    try first.expectNext(&.{"pane_bell"});
+    try first.expectNext(&.{"client_detached"});
+    try second.expectNext(&.{"pane_bell"});
+    inline for (.{ &first, &second }) |probe| {
+        try probe.expectNext(&.{"pane_output"});
+        try std.testing.expectEqual(@as(u64, 0), probe.connection.dropped_events);
+        try probe.expectEmpty();
+    }
+    try std.testing.expectEqual(lost, server.dropped_events.load(.monotonic));
+}
 
 test "pane_output reaches only attached or subscribed connections; lifecycle events reach all" {
     if (!(builtin.os.tag == .linux or builtin.os.tag.isDarwin())) return error.SkipZigTest;
@@ -309,8 +400,7 @@ test "every native pane_activity edge is forwarded; pane_output is not an activi
     var probe = try QueueProbe.init(&server);
     defer probe.deinit();
 
-    // The native session decides the idle-to-active edge; the server adds no
-    // second throttle, so two edges are two notifications.
+    // The server forwards both native edges without throttling.
     Server.handleNativeEvent(&server, .{ .pane_activity = .{ .pane_id = "busy", .last_activity_ms = 100, .generation = 2 } });
     try probe.expectNext(&.{ "\"method\":\"pane_activity\"", "\"pane_id\":\"busy\"", "\"last_activity_ms\":100", "\"generation\":2" });
     Server.handleNativeEvent(&server, .{ .pane_activity = .{ .pane_id = "busy", .last_activity_ms = 1200, .generation = 2 } });
@@ -348,7 +438,6 @@ test "a flooded slow subscriber gets pane_output_dropped and stays connected; qu
     var index: u64 = 0;
     while (index < chunks) : (index += 1) emitOutput(&server, "noisy", chunk, index * chunk.len);
 
-    // A lifecycle event after the flood still reaches everyone.
     Server.handleNativeEvent(&server, .{ .pane_bell = .{ .pane_id = "noisy", .last_bell_ms = 9, .generation = 3 } });
 
     try std.testing.expect(!slow.connection.isClosed());

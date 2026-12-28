@@ -162,9 +162,8 @@ pub const RpcClient = struct {
 
     fn exchange(self: *RpcClient, id: u32, operation: []const u8, frame: []const u8, dl: Deadline) !Response {
         assert(frame.len > 0 and frame[frame.len - 1] == '\n');
-        connect_terminal.sendFrame(self.fd, frame, dl.remainingMs()) catch |err| switch (err) {
+        sendRequest(self.fd, frame, dl) catch |err| switch (err) {
             error.WriteTimeout => return help.diagnostic(self.io, "timed out sending {s}", .{operation}),
-            error.BrokenPipe, error.ConnectionResetByPeer => {},
             else => return err,
         };
         return readResponse(self.allocator, &self.reader, self.fd, id, dl) catch |err| switch (err) {
@@ -173,6 +172,15 @@ pub const RpcClient = struct {
         };
     }
 };
+
+/// A busy daemon can queue a null-id rejection and close before we write.
+/// Still drain its response on a broken pipe or reset.
+pub fn sendRequest(fd: posix.fd_t, frame: []const u8, dl: Deadline) !void {
+    connect_terminal.sendFrame(fd, frame, dl.remainingMs()) catch |err| switch (err) {
+        error.BrokenPipe, error.ConnectionResetByPeer => return,
+        else => return err,
+    };
+}
 
 /// Resolve and validate the daemon socket path following zmux precedence rules.
 pub fn resolveSocketPath(allocator: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
@@ -197,9 +205,15 @@ pub fn resolveSocketPath(allocator: std.mem.Allocator, io: std.Io, override: ?[]
 
 /// Connect to an existing daemon socket with peer-UID verification, or return the raw error.
 pub fn tryConnectPeerVerified(io: std.Io, path: []const u8, deadline_ms: i64) !posix.fd_t {
+    return connectVerified(io, path, deadline_ms);
+}
+
+/// Use null diagnostics for doctor to classify errors without writing to stderr.
+pub fn connectVerified(diagnostics: ?std.Io, path: []const u8, deadline_ms: i64) !posix.fd_t {
     assert(path.len > 0 and path.len <= sys.max_unix_path_len);
     const connected = sys.connectUnixDeadline(path, deadline_ms) catch |err| switch (err) {
         error.Timeout, error.ConnectionTimedOut => {
+            const io = diagnostics orelse return err;
             return help.diagnostic(io, "timed out connecting to daemon at {f}", .{help.escaped(path)});
         },
         else => return err,
@@ -210,25 +224,29 @@ pub fn tryConnectPeerVerified(io: std.Io, path: []const u8, deadline_ms: i64) !p
     sys.tuneUnixSocketBuffers(fd);
 
     const uid = sys.peerEuid(fd) catch {
+        const io = diagnostics orelse return error.UnverifiedPeer;
         return help.diagnostic(io, "could not authenticate daemon at {f}", .{help.escaped(path)});
     };
     if (uid != sys.geteuid()) {
+        const io = diagnostics orelse return error.UnverifiedPeer;
         return help.diagnostic(io, "socket at {f} is owned by uid {d}", .{ help.escaped(path), uid });
     }
-    try verifyManagedParentIfDefault(io, path);
+    try verifyManagedParentIfDefault(diagnostics, path);
     try sys.setNonBlocking(fd);
     return fd;
 }
 
-fn verifyManagedParentIfDefault(io: std.Io, path: []const u8) !void {
+fn verifyManagedParentIfDefault(diagnostics: ?std.Io, path: []const u8) !void {
     if (!socket_path_mod.isDefaultManaged(path, socket_path_mod.processEnv)) return;
     const parent = std.fs.path.dirname(path) orelse return;
     const dir = sys.openDirNoFollow(parent) catch |err| {
+        const io = diagnostics orelse return error.UnverifiedPeer;
         return help.diagnostic(io, "cannot verify socket dir {f}: {s}", .{ help.escaped(parent), @errorName(err) });
     };
     defer sys.close(dir);
     const st = try sys.fstat(dir);
     if (!st.isDir() or st.uid != sys.geteuid() or st.permissions() & 0o077 != 0) {
+        const io = diagnostics orelse return error.UnverifiedPeer;
         return help.diagnostic(io, "socket dir {f} must be 0700 owned by current user", .{help.escaped(parent)});
     }
 }

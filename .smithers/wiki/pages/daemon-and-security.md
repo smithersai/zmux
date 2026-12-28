@@ -25,7 +25,15 @@ Every resolved path is checked for NUL bytes, trailing slashes, and `sockaddr_un
 
 Both the daemon (`src/server.zig`) and client (`src/connect.zig`) verify peer effective UIDs over the UNIX socket (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` / `getpeereid` on macOS) before accepting or sending RPC requests. Foreign-UID connections are rejected immediately and verified in CI by the root-level foreign-UID integration test step.
 
+## Read-only daemon diagnostics
+
+`src/cli/doctor.zig` uses the same peer and directory checks as other CLI commands through `src/cli/rpc.zig`. It never spawns a daemon. A valid `daemon.ping` result from `src/server/dispatch.zig` sets `daemonProbe` to `ok` and populates the counters. The probe accepts v0.4.0 replies without the newer counters.
+
+At capacity, `src/server/accept.zig` can send a null-ID limit error and close before the client writes. The probe drains this reply even after a failed write and reports `rejected`. Only a missing socket or refused connection reports `absent`. The probe uses fixed failure labels and omits raw messages and notifications. See `docs/agents.md` for operator actions.
+
 ## Slow-client backpressure and shutdown
+
+`src/server/events.zig` counts one lost notification in `droppedEvents` if preparation fails before delivery. The rate-limited `event_preparation_failed` warning records only the stage and error name. Once delivery begins, each connection accounts for its own output evictions in `src/server/conn_queue.zig`.
 
 - Outbound control responses and output notifications enforce strict per-connection byte ceilings (`max_queued_bytes`, `max_control_bytes`).
 - A slow output consumer never blocks the PTY reader or other attached clients: output frames are dropped cleanly with a `pane_output_dropped` notification carrying `resume_offset`, while an overly backlogged control channel disconnects cleanly.

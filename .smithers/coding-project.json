@@ -95,7 +95,12 @@
         "src/server.zig",
         "src/server/socket_bind.zig",
         "src/server/socket_dir.zig",
+        "src/server/accept.zig",
         "src/server/dispatch.zig",
+        "src/server/events.zig",
+        "src/cli/doctor.zig",
+        "src/cli/rpc.zig",
+        "docs/agents.md",
         "src/server/conn_queue.zig",
         "src/socket_path.zig",
         "src/log.zig"
