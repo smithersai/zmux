@@ -100,18 +100,28 @@ fn fuzzLiveMuxManager(_: void, smith: *std.testing.Smith) !void {
                 if (manager.paneCount() >= max_live_panes) continue;
                 const title = corpus.drawAsciiSlice(smith, &name_buf);
                 const cmd: []const u8 = if (smith.value(bool)) "cat" else "exit 0";
-                var pane = try manager.createSessionPane(.{
+                if (manager.createSessionPane(.{
                     .title = if (title.len > 0) title else null,
                     .shell = "/bin/sh",
                     .command = cmd,
                     .rows = smith.valueRangeAtMost(u16, 1, 100),
                     .cols = smith.valueRangeAtMost(u16, 1, 200),
                     .scrollback_bytes = 2048,
-                });
-                defer pane.deinit();
-                try session_ids.append(allocator, try allocator.dupe(u8, pane.session_id));
-                try window_ids.append(allocator, try allocator.dupe(u8, pane.window_id));
-                try pane_ids.append(allocator, try allocator.dupe(u8, pane.pane_id));
+                })) |handle| {
+                    var pane = handle;
+                    defer pane.deinit();
+                    try session_ids.append(allocator, try allocator.dupe(u8, pane.session_id));
+                    try window_ids.append(allocator, try allocator.dupe(u8, pane.window_id));
+                    try pane_ids.append(allocator, try allocator.dupe(u8, pane.pane_id));
+                } else |err| switch (err) {
+                    // Only a live session with this name justifies the rejection.
+                    error.DuplicateSessionName => {
+                        const native = manager.find(title) orelse return error.UnjustifiedRejection;
+                        native.release();
+                    },
+                    error.NameShadowsId => {},
+                    else => return err,
+                }
             },
             .new_window => {
                 if (manager.paneCount() >= max_live_panes or session_ids.items.len == 0) continue;
@@ -174,7 +184,8 @@ fn fuzzLiveMuxManager(_: void, smith: *std.testing.Smith) !void {
             },
             .attach_client => {
                 if (pane_ids.items.len == 0) continue;
-                const target = if (smith.value(bool))
+                // Terminated sessions leave their pane ids behind as stale targets.
+                const target = if (smith.value(bool) or session_ids.items.len == 0)
                     pane_ids.items[smith.index(pane_ids.items.len)]
                 else
                     session_ids.items[smith.index(session_ids.items.len)];
@@ -930,6 +941,42 @@ test "fuzz-live: mux.Manager stateful PTY model checker" {
                 .{ .int = 14 }, // terminate_target
                 .{ .int = 1 },
                 .{ .int = 0 },
+                .{ .eos = true },
+            }),
+            // A second session may not reuse a live session's name.
+            corpus.seed(&.{
+                .{ .eos = false },
+                .{ .int = 0 }, // create_session
+                .{ .slice = "work" },
+                .{ .int = 1 }, // cat
+                .{ .int = 24 },
+                .{ .int = 80 },
+                .{ .eos = false },
+                .{ .int = 0 }, // create_session
+                .{ .slice = "work" },
+                .{ .int = 1 }, // cat
+                .{ .int = 24 },
+                .{ .int = 80 },
+                .{ .eos = true },
+            }),
+            // Attach after the only session is gone.
+            corpus.seed(&.{
+                .{ .eos = false },
+                .{ .int = 0 }, // create_session
+                .{ .slice = "work" },
+                .{ .int = 1 }, // cat
+                .{ .int = 24 },
+                .{ .int = 80 },
+                .{ .eos = false },
+                .{ .int = 14 }, // terminate_target
+                .{ .int = 0 }, // session
+                .{ .int = 0 },
+                .{ .eos = false },
+                .{ .int = 7 }, // attach_client
+                .{ .int = 0 }, // session
+                .{ .int = 0 },
+                .{ .int = 24 },
+                .{ .int = 80 },
                 .{ .eos = true },
             }),
         },

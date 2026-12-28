@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Keep delivering notifications and replies when a synchronous Python listener raises an exception.
+- Reattach to the same screen after a one-column pane that showed a wide character grows, and after the alternate screen changes origin mode.
 
 ## [0.5.3] - 2026-12-27
 

@@ -226,7 +226,7 @@ pub const Terminal = struct {
         if (intermediates.len > 0) return;
         switch (final) {
             '7' => self.cur.save(self.modes.alt_screen, &self.modes),
-            '8' => self.cur.restore(self.modes.alt_screen, &self.modes, self.rows(), self.cols()),
+            '8' => self.restoreCursor(),
             'D' => self.indexDown(),
             'E' => {
                 self.cur.col = 0;
@@ -286,7 +286,7 @@ pub const Terminal = struct {
             'H', 'f' => self.cursorPosition(ev.param(0, 1), ev.param(1, 1)),
             'd' => self.cursorVertical(ev.param(0, 1)),
             's' => self.cur.save(self.modes.alt_screen, &self.modes),
-            'u' => self.cur.restore(self.modes.alt_screen, &self.modes, g.rows, g.cols),
+            'u' => self.restoreCursor(),
             else => return false,
         }
         return true;
@@ -373,6 +373,23 @@ pub const Terminal = struct {
             },
         }
         self.cur.clamp(self.rows(), self.cols());
+        self.confineToMargins();
+    }
+
+    fn restoreCursor(self: *Terminal) void {
+        self.cur.restore(self.modes.alt_screen, &self.modes, self.rows(), self.cols());
+        self.confineToMargins();
+    }
+
+    /// Origin mode never leaves the cursor outside the scroll margins, even
+    /// when the screen or the margins changed since the cursor was placed.
+    fn confineToMargins(self: *Terminal) void {
+        if (!self.modes.origin_mode) return;
+        const g = self.activeGrid();
+        const row = std.math.clamp(self.cur.row, g.scroll_top, g.scroll_bottom);
+        if (row != self.cur.row) self.cur.pending_wrap = false;
+        self.cur.row = row;
+        assert(self.cur.row >= g.scroll_top and self.cur.row <= g.scroll_bottom);
     }
 
     fn moveUp(self: *Terminal, n: u16) void {
@@ -633,4 +650,33 @@ test "Terminal widening the screen cancels a deferred wrap" {
     try term.resize(3, 6);
     term.feed("g");
     try std.testing.expectEqual(@as(u21, 'g'), term.activeGrid().cellAt(1, 0).cp);
+}
+
+test "Terminal origin mode keeps restored cursors inside the scroll margins" {
+    const cases = [_]struct { seq: []const u8, row: u16 }{
+        // Leaving the alternate screen returns to the primary margins.
+        .{ .seq = "\x1b[2r\x1b[?47h\x1b[?6h\x1b[?47l", .row = 1 },
+        .{ .seq = "\x1b[2r\x1b[?1047h\x1b[?6h\x1b[?1047l", .row = 1 },
+        .{ .seq = "\x1b[1;2r\x1b[?47h\x1b[4;1H\x1b[?6h\x1b[4;1H\x1b[?47l", .row = 1 },
+        // The margins moved after the cursor was saved.
+        .{ .seq = "\x1b[?6h\x1b7\x1b[2;3r\x1b8", .row = 1 },
+        .{ .seq = "\x1b[?6h\x1b[4;1H\x1b[s\x1b[2;3r\x1b[u", .row = 2 },
+        // Without origin mode the cursor may stay outside the margins.
+        .{ .seq = "\x1b7\x1b[2;3r\x1b8", .row = 0 },
+    };
+    for (cases) |case| {
+        var term = try Terminal.init(std.testing.allocator, .{ .rows = 4, .cols = 6 });
+        defer term.deinit();
+        term.feed(case.seq);
+        try std.testing.expectEqual(case.row, term.cursor().row);
+    }
+}
+
+test "Terminal widening a one-column screen blanks wide glyphs that never fit" {
+    var term = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = 1 });
+    defer term.deinit();
+    term.feed("\u{4e16}a");
+    try term.resize(3, 6);
+    try std.testing.expectEqual(@as(u21, ' '), term.activeGrid().cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'a'), term.activeGrid().cellAt(1, 0).cp);
 }
