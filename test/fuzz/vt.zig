@@ -270,6 +270,34 @@ test "fuzz: VT stateful chaos, resize, alt-screen, OSC, ANSI roundtrip, and OOM"
                 .{ .int = 0 },
                 .{ .eos = true },
             }),
+            // A wide glyph in one column, then a wider screen.
+            corpus.seed(&.{
+                .{ .int = 2 },
+                .{ .int = 1 },
+                .{ .int = 4 },
+                .{ .eos = false },
+                .{ .int = 0 }, // feed_raw
+                .{ .slice = "世" },
+                .{ .eos = false },
+                .{ .int = 3 }, // resize
+                .{ .int = 2 },
+                .{ .int = 6 },
+                .{ .eos = false },
+                .{ .int = 5 }, // ansi_roundtrip
+                .{ .eos = true },
+            }),
+            // Origin mode set on the alternate screen, margins on the primary.
+            corpus.seed(&.{
+                .{ .int = 4 },
+                .{ .int = 6 },
+                .{ .int = 0 },
+                .{ .eos = false },
+                .{ .int = 0 }, // feed_raw
+                .{ .slice = "\x1b[2r\x1b[?47h\x1b[?6h\x1b[?47l" },
+                .{ .eos = false },
+                .{ .int = 5 }, // ansi_roundtrip
+                .{ .eos = true },
+            }),
         },
     });
 }

@@ -670,3 +670,25 @@ test "pending wrap stays clear after explicit cursor positioning" {
 test "pending wrap stays clear with autowrap disabled" {
     try expectWrapRestore("\x1b[?7labcd", "X", 4);
 }
+
+fn expectResizedRestore(rows: u16, cols: u16, before: []const u8, new_cols: u16, after: []const u8) !void {
+    var src = try Terminal.init(std.testing.allocator, .{ .rows = rows, .cols = cols });
+    defer src.deinit();
+    src.feed(before);
+    try src.resize(rows, new_cols);
+    src.feed(after);
+    var dst = try Terminal.init(std.testing.allocator, .{ .rows = rows, .cols = new_cols });
+    defer dst.deinit();
+    try expectSameRestore(&src, &dst);
+}
+
+test "renderAnsiRestore matches after a one-column screen with wide glyphs grows" {
+    try expectResizedRestore(4, 1, "\u{1f680}", 6, "");
+    try expectResizedRestore(4, 1, "\u{4e16}", 2, "d");
+    try expectResizedRestore(4, 1, "\u{4e16}\x1b[?1049h\u{4e16}", 3, "\u{1f680}");
+}
+
+test "renderAnsiRestore matches when origin mode was set on the other screen" {
+    try expectResizedRestore(4, 6, "", 6, "\x1b[2r\x1b[?47h\x1b[?6h\x1b[?47l");
+    try expectResizedRestore(4, 6, "", 6, "\x1b[?47h\x1b[3;4r\x1b[?47l\x1b[?6h\x1b[?47h");
+}
