@@ -153,11 +153,17 @@ pub fn takeDetachedClients(self: *Manager, allocator: Allocator) ![]DetachedClie
 /// Moves the client to `pane_id` and resizes that pane to the client's
 /// size (last writer wins). All allocation happens before any change.
 pub fn switchClient(self: *Manager, client_id: []const u8, pane_id: []const u8) !void {
+    const native = try switchClientRetained(self, client_id, pane_id);
+    native.release();
+}
+
+/// Return the exact retained destination chosen while resolving the target.
+pub fn switchClientRetained(self: *Manager, client_id: []const u8, pane_id: []const u8) !*NativeSession {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
     const client = lookup.findClientLocked(self, client_id) orelse return error.ClientNotFound;
-    const found = lookup.findPaneWithParentsLocked(self, pane_id) orelse return error.PaneNotFound;
+    const found = lookup.resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound;
     const session_id = try self.allocator.dupe(u8, found.session.id);
     errdefer self.allocator.free(session_id);
     const window_id = try self.allocator.dupe(u8, found.window.id);
@@ -182,6 +188,8 @@ pub fn switchClient(self: *Manager, client_id: []const u8, pane_id: []const u8) 
     client.window_id = window_id;
     self.allocator.free(client.pane_id);
     client.pane_id = owned_pane_id;
+    found.pane.native.retain();
+    return found.pane.native;
 }
 
 /// Resize a pane: the native PTY (when running), the spawn spec used by
@@ -496,4 +504,28 @@ test "switchClient allocation failures leave the client fully on its old pane" {
 
 test "attachOrCreateClient allocation failures leave no session behind" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, attachOrCreateForFailureTest, .{});
+}
+
+test "session aliases resolve once to the active pane through multi-window mutations" {
+    const a = std.testing.allocator;
+    var manager = Manager.init(a, std.testing.io, null);
+    defer manager.deinit();
+    var first = try manager.createSessionPane(.{ .title = "work", .shell = "/bin/sh", .command = "exec cat" });
+    defer first.deinit();
+    var client = try manager.attachClient(first.pane_id, 24, 80);
+    defer client.deinit(a);
+    var next = try manager.newWindow(first.pane_id, cat_opts);
+    defer next.deinit();
+    try std.testing.expectEqualStrings(first.session_id, next.session_id);
+    var split = try manager.splitPane("work", .horizontal, cat_opts);
+    defer split.deinit();
+    try std.testing.expectEqualStrings(next.window_id, split.window_id);
+    for ([_][]const u8{ "work", first.session_id, split.pane_id }) |target| {
+        try manager.selectPane(target);
+        try manager.renamePane(target, "renamed", true);
+        const resolved = try manager.switchClientRetained(client.id, target);
+        defer resolved.release();
+        try std.testing.expectEqualStrings(split.pane_id, resolved.id);
+    }
+    try manager.checkInvariants(a);
 }

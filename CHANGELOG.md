@@ -3,6 +3,11 @@
 ## Unreleased
 
 - Keep delivering notifications and replies when a synchronous Python listener raises an exception.
+- Accept a session name or session ID wherever a command selects, renames, splits, switches to or opens a window beside a pane.
+- Stop waiting forever when a respawn listener clears the event sinks while pane output is held back.
+- Announce overlapping forced respawns of one pane in generation order.
+- Close a C client connection after a request times out so a late reply cannot be read as the answer to the next request.
+- Send the `events.subscribe` reply before any event from the new subscription.
 
 ## [0.5.3] - 2026-12-27
 

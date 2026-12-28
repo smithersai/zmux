@@ -28,7 +28,7 @@ pub fn selectPane(self: *Manager, pane_id: []const u8) !void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
-    const found = findPaneWithParentsLocked(self, pane_id) orelse return error.PaneNotFound;
+    const found = resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound;
     assert(std.mem.eql(u8, found.pane.window_id, found.window.id));
     const active_pane = try self.allocator.dupe(u8, found.pane.id);
     errdefer self.allocator.free(active_pane);
@@ -76,7 +76,7 @@ pub fn renameWindow(self: *Manager, window_id: []const u8, title: []const u8) !v
 pub fn renamePane(self: *Manager, pane_id: []const u8, title: []const u8, custom: bool) !void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const pane = findPaneLocked(self, pane_id) orelse return error.PaneNotFound;
+    const pane = (resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound).pane;
     try validateNameText(title);
     const owned = try self.allocator.dupe(u8, title);
     errdefer self.allocator.free(owned);
