@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-549pukNHBYb7r5UmNvhWgn1dISq9EVh9xDnLPAOR8aI='; style-src 'sha256-VfXALgkKnOI1J9gHqFwGoaNaTxbxz1jx1TQZuLrQ4bU='; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-aUkP6JE3Q+h5CTjunnvllYaqDEhUpO+QGhfT/aiZBOM='; style-src 'sha256-VfXALgkKnOI1J9gHqFwGoaNaTxbxz1jx1TQZuLrQ4bU='; base-uri 'none'; form-action 'none'; connect-src 'none'">
 <title>zmux Protocol &amp; Ring-Buffer Playground</title>
 <style>
 :root { color-scheme: light dark; font: 14.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -111,13 +111,14 @@ button.primary { background: Highlight; color: HighlightText; border-color: High
     </div>
 
     <div id="ring-panel" hidden>
-      <label>PTY Output Chunks (one chunk per line)
-        <textarea id="chunks" spellcheck="false" autocomplete="off">zmuxd v0.4.0 starting
+      <label>PTY Output Chunks
+        <textarea id="chunks" aria-describedby="chunks-help" spellcheck="false" autocomplete="off">zmuxd v0.4.0 starting
 $ zig build test
 522/531 tests passed
 $ echo hello-smithers
 hello-smithers</textarea>
       </label>
+      <small id="chunks-help">Enter up to 64 nonempty lines. Blank lines are ignored. Line breaks separate chunks and add no bytes.</small>
     </div>
 
     <div id="trace-panel" hidden>
@@ -206,9 +207,13 @@ const badgeEl = document.getElementById("mode-badge");
 
 let port = null;
 let nextId = 0;
+let pendingId = null;
 
 function toB64(str) {
-  const bytes = new TextEncoder().encode(str);
+  return bytesToB64(new TextEncoder().encode(str));
+}
+
+function bytesToB64(bytes) {
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
@@ -253,21 +258,35 @@ function localExec(params) {
     };
   }
   if (params.mode === "ringbuffer") {
-    const cap = Math.max(8, Math.min(65536, Number(params.capacity) || 48));
+    const cap = Math.trunc(Math.max(8, Math.min(65536, Number(params.capacity) || 64)));
     let total = 0;
-    let buf = "";
+    const encoder = new TextEncoder();
+    const buffer = new Uint8Array(cap);
     const notifications = [];
     for (const chunk of (params.chunks || []).slice(0, 64)) {
-      const text = String(chunk) + "\n";
+      const bytes = encoder.encode(String(chunk));
       const offset = total;
-      total += new TextEncoder().encode(text).length;
-      buf += text;
-      if (buf.length > cap) buf = buf.slice(buf.length - cap);
-      notifications.push({ jsonrpc: "2.0", method: "pane_output", params: { pane_id: "pane-1", data_base64: toB64(text), offset, generation: 1 } });
+      total += bytes.length;
+      // Mirror simulateRingBuffer in run.mjs. Only the text preview decodes the retained bytes.
+      const tail = bytes.subarray(-cap);
+      const previous = Math.min(offset, cap);
+      const keep = Math.min(previous, cap - tail.length);
+      buffer.copyWithin(0, previous - keep, previous);
+      buffer.set(tail, keep);
+      notifications.push({
+        jsonrpc: "2.0", method: "pane_output",
+        params: { pane_id: "pane-1", data_base64: bytesToB64(bytes), offset, generation: 1 }
+      });
     }
+    const replay = buffer.subarray(0, total);
     return {
       ok: true,
-      response: { capacity: cap, totalBytesWritten: total, retainedBytes: new TextEncoder().encode(buf).length, evictedBytes: Math.max(0, total - new TextEncoder().encode(buf).length), replayEndOffset: total, replayText: buf, replayBase64: toB64(buf) },
+      response: {
+        capacity: cap, totalBytesWritten: total, retainedBytes: replay.length,
+        evictedBytes: total - replay.length, replayEndOffset: total,
+        replayText: new TextDecoder("utf-8", { ignoreBOM: true }).decode(replay),
+        replayBase64: bytesToB64(replay)
+      },
       notifications,
       notes: ["Scrollback retains the newest capacity bytes and returns replayEndOffset so attaching clients discard duplicate live bytes."]
     };
@@ -283,15 +302,22 @@ function localExec(params) {
     return { ok: false, response: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "InvalidRequest", data: { kind: "invalid_request" } } }, notifications: [], notes: ["Requires jsonrpc: 2.0 and string method."] };
   }
   const hasId = Object.prototype.hasOwnProperty.call(parsed, "id");
+  function reply(body, notes, notifications = []) {
+    const response = hasId ? { jsonrpc: "2.0", id: parsed.id, ...body } : null;
+    return { ok: !body.error, response, notifications, notes };
+  }
   if (!KNOWN.has(parsed.method)) {
-    return { ok: false, response: hasId ? { jsonrpc: "2.0", id: parsed.id, error: { code: -32601, message: "MethodNotFound", data: { kind: "method_not_found" } } } : null, notifications: [], notes: ["Unknown method name."] };
+    return reply({ error: { code: -32601, message: "MethodNotFound", data: { kind: "method_not_found" } } },
+      ["Unknown method name."]);
   }
   const p = parsed.params && typeof parsed.params === "object" && !Array.isArray(parsed.params) ? parsed.params : {};
   if (parsed.method === "session.create" && (p.id === "duplicate" || p.name === "duplicate")) {
-    return { ok: false, response: { jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: "DuplicateSessionName", data: { kind: "conflict" } } }, notifications: [], notes: ["Decision D5: session names are unique across the daemon."] };
+    return reply({ error: { code: -32000, message: "DuplicateSessionName", data: { kind: "conflict" } } },
+      ["Decision D5: session names are unique across the daemon."]);
   }
   if (parsed.method === "pane.respawn" && p.kill !== true) {
-    return { ok: false, response: { jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: "PaneRunning", data: { kind: "conflict" } } }, notifications: [], notes: ["Decision D4: pane.respawn defaults to kill=false on a running pane."] };
+    return reply({ error: { code: -32000, message: "PaneRunning", data: { kind: "conflict" } } },
+      ["Decision D4: pane.respawn defaults to kill=false on a running pane."]);
   }
   const notifications = [];
   let result = { ok: true, method: parsed.method };
@@ -309,7 +335,7 @@ function localExec(params) {
   } else if (parsed.method === "mux.snapshot") {
     result = { sessions: [{ id: "session-1", name: "work", windows: [{ id: "window-1", panes: [{ id: "pane-1", generation: 1, rows: 40, cols: 120 }] }] }], clients: [{ id: "client-1", paneId: "pane-1" }] };
   }
-  return { ok: true, response: hasId ? { jsonrpc: "2.0", id: parsed.id, result } : null, notifications, notes };
+  return reply({ result }, notes, notifications);
 }
 
 function fromB64(b64) {
@@ -324,8 +350,10 @@ function fromB64(b64) {
 }
 
 function paint(data) {
-  const payload = data.response ?? data.result ?? data;
-  responseOut.textContent = JSON.stringify(payload, null, 2);
+  const payload = Object.hasOwn(data, "response") ? data.response : data.result ?? data;
+  responseOut.textContent = payload === null
+    ? "No response (JSON-RPC notification)"
+    : JSON.stringify(payload, null, 2);
 
   const chips = [];
   const res = payload?.result ?? payload;
@@ -359,7 +387,8 @@ function paint(data) {
   replayWrap.hidden = preview.length === 0;
   replayOut.textContent = preview;
 
-  const notifs = Array.isArray(data.notifications) ? data.notifications : [];
+  const notifications = data.notifications ?? data.result?.notifications;
+  const notifs = Array.isArray(notifications) ? notifications : [];
   notifWrap.hidden = notifs.length === 0;
   notifOut.textContent = JSON.stringify(notifs, null, 2);
   notesOut.replaceChildren();
@@ -369,6 +398,10 @@ function paint(data) {
     notesOut.appendChild(li);
   }
   resultCard.hidden = false;
+  if (payload === null) {
+    statusEl.textContent = data.ok ? "Notification valid" : "Notification rejected";
+    return;
+  }
   const mode = modeEl.value;
   statusEl.textContent = !data.ok
     ? "Contract error returned"
@@ -381,14 +414,28 @@ function paint(data) {
 
 function executeCurrent() {
   const mode = modeEl.value;
+  pendingId = null;
+  const chunks = [];
+  if (mode === "ringbuffer") {
+    for (const [chunk] of chunksEl.value.matchAll(/[^\n]+/g)) {
+      if (chunks.length === 64) {
+        resultCard.hidden = true;
+        statusEl.textContent = "Enter at most 64 nonempty lines to simulate replay.";
+        return;
+      }
+      chunks.push(chunk);
+    }
+  }
   const params = mode === "ringbuffer"
-    ? { mode: "ringbuffer", capacity: Number(capEl.value), chunks: chunksEl.value.split("\n").filter(Boolean) }
+    ? { mode: "ringbuffer", capacity: Number(capEl.value), chunks }
     : mode === "session_trace"
       ? { mode: "session_trace", sessionId: traceSessionEl.value.trim(), command: traceCmdEl.value.trim(), input: traceInputEl.value }
       : { mode: "rpc", frame: frameEl.value.trim() };
   if (port) {
+    resultCard.hidden = true;
     statusEl.textContent = "Running in Smithers sandbox...";
-    port.postMessage({ jsonrpc: "2.0", id: ++nextId, method: "playground/exec", params });
+    pendingId = ++nextId;
+    port.postMessage({ jsonrpc: "2.0", id: pendingId, method: "playground/exec", params });
   } else {
     paint(localExec(params));
   }
@@ -437,16 +484,23 @@ if (copyNcBtn) {
   });
 }
 
+function connectPort(channel) {
+  port = channel;
+  port.onmessage = ({ data }) => {
+    if (pendingId === null || data?.id !== pendingId) return;
+    pendingId = null;
+    if (data.result) paint(data.result);
+    else statusEl.textContent = "Playground request failed";
+  };
+}
+
 const nonce = document.documentElement.dataset.smithersNonce;
 if (parent !== window && /^[A-Za-z0-9_-]{22,128}$/.test(nonce ?? "")) {
   window.addEventListener("message", function init(event) {
     const reply = event.data;
     if (event.source !== parent || event.origin !== HOST || reply?.jsonrpc !== "2.0" || reply.id !== "playground" || reply.result?.flow !== "playground/exec" || event.ports.length !== 1) return;
     window.removeEventListener("message", init);
-    port = event.ports[0];
-    port.onmessage = (ev) => {
-      if (ev.data?.result) paint(ev.data.result);
-    };
+    connectPort(event.ports[0]);
     badgeEl.textContent = "Smithers Sandbox Connected";
     statusEl.textContent = "Connected to Smithers Cloud sandbox runner";
   });

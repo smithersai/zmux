@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
+import { runInNewContext } from "node:vm"
 import { executePlaygroundRequest, simulateRingBuffer, simulateSessionTrace } from "./run.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -102,4 +103,109 @@ test("executePlaygroundRequest supports session_trace mode with D1-D6 notes", ()
   assert.equal(out.mode, "session_trace")
   assert.equal(out.notifications.length, 3)
   assert.ok(out.notes.length >= 3)
+})
+
+// Exercise the shipped inline script with just the DOM fields its rendering uses.
+function playground() {
+  const html = readFileSync(join(here, "index.html"), "utf8")
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+  const fields = {}
+  const document = {
+    documentElement: { dataset: {} },
+    querySelectorAll: () => [],
+    createElement: () => ({}),
+    getElementById: id => fields[id] ??= { value: "", addEventListener() {}, replaceChildren() {}, appendChild() {} }
+  }
+  const window = {}
+  const ui = { document, window, parent: window, TextEncoder, TextDecoder, atob, btoa }
+  runInNewContext(script, ui)
+  return { ui, fields }
+}
+
+test("local and runner replay retain the same byte suffix even across split UTF-8 characters", () => {
+  const { ui } = playground()
+  for (const chunks of [[], ["ééééé"], ["🍇", "1234567"], ["a", "b", "🌕🌕🌕"], ["\ufeff", "abc"]]) {
+    for (const capacity of [8, 9, 10]) {
+      const input = { mode: "ringbuffer", capacity, chunks }
+      const bytes = Buffer.from(chunks.join(""))
+      const tail = bytes.subarray(-capacity)
+      const local = ui.localExec(input)
+      const runner = simulateRingBuffer(input)
+      for (const replay of [local.response, runner]) {
+        assert.equal(replay.totalBytesWritten, bytes.length)
+        assert.equal(replay.replayEndOffset, bytes.length)
+        assert.equal(replay.retainedBytes, tail.length)
+        assert.equal(replay.evictedBytes, bytes.length - tail.length)
+        assert.equal(replay.replayText, tail.toString("utf8"))
+        assert.equal(replay.replayBase64, tail.toString("base64"))
+      }
+      assert.deepEqual(JSON.parse(JSON.stringify(local.notifications)), runner.notifications)
+    }
+  }
+})
+
+test("replay separates nonempty lines without adding bytes and rejects more than 64 chunks", () => {
+  const { ui, fields } = playground()
+  fields.mode.value = "ringbuffer"
+  fields.capacity.value = "10"
+  fields.chunks.value = "123456\n\n7890abcd\n"
+  ui.executeCurrent()
+  assert.equal(fields["replay-out"].textContent, "567890abcd")
+  assert.equal(JSON.parse(fields["notif-out"].textContent)[1].params.offset, 6)
+  fields.chunks.value = "x\n".repeat(64)
+  ui.executeCurrent()
+  assert.equal(JSON.parse(fields["response-out"].textContent).totalBytesWritten, 64)
+  fields.chunks.value += "y"
+  ui.executeCurrent()
+  assert.equal(fields["result-card"].hidden, true)
+  assert.match(fields.status.textContent, /64/)
+})
+
+test("notifications display no response, while requests retain their IDs and conflict frames", () => {
+  const { ui, fields } = playground()
+  for (const method of ["daemon.ping", "session.create", "pane.respawn", "unknown"]) {
+    for (const id of [undefined, null, 0]) {
+      const frame = JSON.stringify({ jsonrpc: "2.0", method, params: { id: "duplicate" }, id })
+      const local = ui.localExec({ frame })
+      const runner = executePlaygroundRequest({ frame })
+      assert.equal(local.ok, runner.ok)
+      ui.paint(local)
+      if (id === undefined) {
+        assert.equal(local.response, null)
+        assert.match(fields["response-out"].textContent, /^No response/)
+      } else {
+        assert.equal(local.response.id, id)
+        assert.equal(local.response.error?.message, runner.response.error?.message)
+      }
+    }
+  }
+})
+
+test("only the latest pending playground reply is displayed, exactly once", () => {
+  const { ui, fields } = playground()
+  const sent = []
+  const port = { postMessage: request => sent.push(request) }
+  ui.connectPort(port)
+  fields.mode.value = "rpc"
+  fields.frame.value = '{"jsonrpc":"2.0","id":1,"method":"daemon.ping"}'
+  ui.executeCurrent()
+  fields.mode.value = "ringbuffer"
+  fields.chunks.value = "hello"
+  ui.executeCurrent()
+  const reply = ({ id, params }) => port.onmessage({ data: { id, result: executePlaygroundRequest(params) } })
+  reply(sent[0])
+  assert.equal(fields["result-card"].hidden, true)
+  reply(sent[1])
+  reply(sent[0])
+  assert.equal(fields["replay-out"].textContent, "hello")
+  assert.equal(JSON.parse(fields["notif-out"].textContent).length, 1)
+  reply({ ...sent[0], id: sent[1].id })
+  assert.equal(fields["replay-out"].textContent, "hello")
+  ui.executeCurrent()
+  fields.chunks.value = "x\n".repeat(65)
+  ui.executeCurrent()
+  reply(sent[2])
+  assert.equal(sent.length, 3)
+  assert.equal(fields["result-card"].hidden, true)
+  assert.match(fields.status.textContent, /64/)
 })

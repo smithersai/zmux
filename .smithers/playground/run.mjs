@@ -92,39 +92,42 @@ function rpcError(id, code, message, kind) {
 }
 
 export function simulateRingBuffer({ capacity = 64, chunks = [] }) {
-  const cap = Math.max(8, Math.min(65536, Number(capacity) || 64))
+  const cap = Math.trunc(Math.max(8, Math.min(65536, Number(capacity) || 64)))
   let totalWritten = 0
-  let buffer = ""
+  const buffer = Buffer.alloc(cap)
   const events = []
 
   for (const raw of chunks.slice(0, 64)) {
-    const text = String(raw)
+    const bytes = Buffer.from(String(raw), "utf8")
     const offset = totalWritten
-    totalWritten += Buffer.byteLength(text, "utf8")
-    buffer += text
-    if (buffer.length > cap) {
-      buffer = buffer.slice(buffer.length - cap)
-    }
+    totalWritten += bytes.length
+    // Keep the newest bytes, even when the suffix starts inside a UTF-8 character.
+    const tail = bytes.subarray(-cap)
+    const previous = Math.min(offset, cap)
+    const keep = Math.min(previous, cap - tail.length)
+    buffer.copyWithin(0, previous - keep, previous)
+    buffer.set(tail, keep)
     events.push({
       jsonrpc: "2.0",
       method: "pane_output",
       params: {
         pane_id: "pane-1",
-        data_base64: Buffer.from(text, "utf8").toString("base64"),
+        data_base64: bytes.toString("base64"),
         offset,
         generation: 1
       }
     })
   }
 
+  const replay = buffer.subarray(0, totalWritten)
   return {
     capacity: cap,
     totalBytesWritten: totalWritten,
-    retainedBytes: Buffer.byteLength(buffer, "utf8"),
-    evictedBytes: Math.max(0, totalWritten - Buffer.byteLength(buffer, "utf8")),
+    retainedBytes: replay.length,
+    evictedBytes: totalWritten - replay.length,
     replayEndOffset: totalWritten,
-    replayText: buffer,
-    replayBase64: Buffer.from(buffer, "utf8").toString("base64"),
+    replayText: replay.toString("utf8"),
+    replayBase64: replay.toString("base64"),
     notifications: events
   }
 }
