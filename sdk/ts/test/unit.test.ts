@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { Duplex } from "node:stream";
 
 import {
   AttachedPane,
   PaneStreamReconciler,
   type ZmuxPaneTransport,
 } from "../src/attached-pane.ts";
-import { isOriginAllowed, verifyBearerToken } from "../src/bridge.ts";
-import { ZmuxFrameError, ZmuxRpcError } from "../src/errors.ts";
+import { ZmuxBridge, isOriginAllowed, verifyBearerToken } from "../src/bridge.ts";
+import { ZmuxClient } from "../src/client.ts";
+import { ZmuxFrameError, ZmuxRpcError, ZmuxTimeoutError } from "../src/errors.ts";
 import { NdjsonFrameParser, decodeBase64, encodeBase64 } from "../src/framing.ts";
 import {
   SocketPathError,
@@ -444,6 +450,138 @@ describe("bridge auth & origin security helpers", () => {
 
     expect(isOriginAllowed("https://app.example.com", ["https://app.example.com"])).toBe(true);
     expect(isOriginAllowed("http://localhost:3000", ["https://app.example.com"])).toBe(false);
+  });
+});
+
+/** A UNIX-socket server that answers each NDJSON request with `reply`. */
+async function withFakeDaemon(
+  reply: (request: { id: number; method: string }, socket: net.Socket) => void,
+  run: (socketPath: string, open: Set<net.Socket>) => Promise<void>,
+): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zmux-sdk-"));
+  const socketPath = path.join(dir, "d.sock");
+  const open = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    open.add(socket);
+    socket.on("close", () => open.delete(socket));
+    socket.on("error", () => {});
+    const parser = new NdjsonFrameParser();
+    socket.on("data", (chunk) => {
+      for (const line of parser.push(chunk)) reply(JSON.parse(line), socket);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    await run(socketPath, open);
+  } finally {
+    for (const socket of open) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("ZmuxClient request timeouts", () => {
+  test("pane.wait and pane.exec outlast the default timeout, other calls do not", async () => {
+    await withFakeDaemon(
+      ({ id, method }, socket) => {
+        if (method === "daemon.ping") return;
+        setTimeout(() => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: { method } })}\n`), 200);
+      },
+      async (socketPath) => {
+        const client = await ZmuxClient.connect({ socketPath, defaultRequestTimeoutMs: 40 });
+        try {
+          const waits: unknown[] = await Promise.all([
+            client.waitPane({ paneId: "p1", exit: true }),
+            client.waitPane({ paneId: "p1", exit: true, timeoutMs: 3_000_000_000 }),
+            client.execPane({ paneId: "p1", command: "true", timeoutMs: 1_000 }),
+          ]);
+          expect(waits).toEqual([{ method: "pane.wait" }, { method: "pane.wait" }, { method: "pane.exec" }]);
+          await expect(client.ping()).rejects.toBeInstanceOf(ZmuxTimeoutError);
+          await expect(client.waitPane({ paneId: "p1", exit: true }, { timeoutMs: 20 })).rejects.toBeInstanceOf(
+            ZmuxTimeoutError,
+          );
+        } finally {
+          client.close();
+        }
+      },
+    );
+  });
+});
+
+describe("ZmuxBridge malformed and abandoned requests", () => {
+  const upgradeRequest = (url: string) => ({
+    url,
+    headers: {
+      host: "localhost",
+      upgrade: "websocket",
+      authorization: "Bearer secret",
+      "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "sec-websocket-version": "13",
+    },
+  });
+  const fakeSocket = () => {
+    const written: string[] = [];
+    const socket = new Duplex({
+      read() {},
+      write(chunk, _encoding, done) {
+        written.push(String(chunk));
+        done();
+      },
+    });
+    return { socket, written };
+  };
+  const upgrade = (bridge: ZmuxBridge, url: string, socket: Duplex) =>
+    (
+      bridge as unknown as {
+        handleUpgrade(req: unknown, socket: Duplex, head: Buffer): Promise<void>;
+      }
+    ).handleUpgrade(upgradeRequest(url), socket, Buffer.alloc(0));
+
+  test("answers 400 to a request target that is not a URL", async () => {
+    const bridge = new ZmuxBridge({ port: 0, token: "secret", socketPath: "/tmp/zmux-missing.sock" });
+    const { port } = await bridge.start();
+    try {
+      const status = await new Promise<string>((resolve, reject) => {
+        const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+          socket.write("GET // HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        });
+        const timer = setTimeout(() => {
+          socket.destroy();
+          reject(new Error("bridge did not answer"));
+        }, 2_000);
+        socket.once("data", (chunk) => {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve(String(chunk).split("\r\n")[0]!);
+        });
+        socket.once("error", reject);
+      });
+      expect(status).toContain("400");
+
+      const { socket, written } = fakeSocket();
+      await upgrade(bridge, "//", socket);
+      expect(written.join("")).toContain("HTTP/1.1 400");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("releases the daemon connection when the peer resets during the upgrade", async () => {
+    await withFakeDaemon(
+      () => {},
+      async (socketPath, open) => {
+        const bridge = new ZmuxBridge({ port: 0, token: "secret", socketPath });
+        const { socket } = fakeSocket();
+        const pending = upgrade(bridge, "/ws", socket);
+        expect(socket.listenerCount("error")).toBe(1);
+        socket.destroy(new Error("ECONNRESET"));
+        await pending;
+        const { activeWs } = bridge as unknown as { activeWs: Set<unknown> };
+        expect(activeWs.size).toBe(0);
+        for (let i = 0; i < 100 && open.size > 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+        expect(open.size).toBe(0);
+      },
+    );
   });
 });
 

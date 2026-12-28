@@ -161,6 +161,9 @@ pub fn runCaptureFollow(
     } else {
         try connect_terminal.replayScrollback(client.allocator, attach.result(), out_fd);
     }
+    // `session_exited` was sent before this attach, so nothing would end the loop.
+    const exited = connect_wire.jsonField(attach.result(), "exited");
+    if (exited == .bool and exited.bool) return;
 
     var state: connect_events.RunState = .{
         .pane_id = pane_id,
@@ -199,12 +202,23 @@ fn streamFollowLoop(
 }
 
 /// Read all bytes from `in_fd` (up to `max_stdin_send_bytes`) and forward via `session.send`.
+/// Fails after sending the limit when more input remains.
 pub fn sendFromFd(client: *rpc.RpcClient, target: []const u8, in_fd: posix.fd_t, enter: bool) !void {
-    assert(target.len > 0 and in_fd >= 0);
+    return sendFromFdBounded(client, target, in_fd, enter, max_stdin_send_bytes);
+}
+
+fn sendFromFdBounded(
+    client: *rpc.RpcClient,
+    target: []const u8,
+    in_fd: posix.fd_t,
+    enter: bool,
+    limit: usize,
+) !void {
+    assert(target.len > 0 and in_fd >= 0 and limit > 0);
     var total: usize = 0;
     var buf: [16 * 1024]u8 = undefined;
-    while (total < max_stdin_send_bytes) {
-        const n = try posix.read(in_fd, &buf);
+    while (total < limit) {
+        const n = try posix.read(in_fd, buf[0..@min(buf.len, limit - total)]);
         if (n == 0) break;
         total += n;
         const b64 = try connect_wire.base64Encode(client.allocator, buf[0..n]);
@@ -215,6 +229,10 @@ pub fn sendFromFd(client: *rpc.RpcClient, target: []const u8, in_fd: posix.fd_t,
         }, rpc.default_timeout_ms);
         defer resp.deinit(client.allocator);
         if (resp.rpcError()) |err| return help.reportRpcError(client.io, err);
+    }
+    assert(total <= limit);
+    if (total == limit and (try posix.read(in_fd, buf[0..1])) > 0) {
+        return help.diagnostic(client.io, "stdin is over the {d} byte limit, the rest was not sent", .{limit});
     }
     if (enter) {
         const cr = try client.call("session.send", .{
@@ -273,6 +291,11 @@ pub fn waitFallback(client: *rpc.RpcClient, parsed: args_mod.ParsedArgs, out_fd:
     try pollWaitLoop(client, parsed, &state, &acc, out_fd);
 }
 
+/// A millisecond count that is safe to add to a monotonic timestamp.
+fn waitSpanMs(ms: u64) i64 {
+    return @intCast(@min(ms, std.math.maxInt(i32)));
+}
+
 fn pollWaitLoop(
     client: *rpc.RpcClient,
     parsed: args_mod.ParsedArgs,
@@ -280,7 +303,7 @@ fn pollWaitLoop(
     acc: *std.ArrayList(u8),
     out_fd: posix.fd_t,
 ) !void {
-    const end_ms = sys.monotonicMs() + @as(i64, @intCast(parsed.timeout_ms));
+    const end_ms = sys.monotonicMs() + waitSpanMs(parsed.timeout_ms);
     var last_activity = sys.monotonicMs();
     while (true) {
         const now = sys.monotonicMs();
@@ -290,7 +313,7 @@ fn pollWaitLoop(
         }
         var wait_ms = end_ms - now;
         if (parsed.idle_ms) |idle| {
-            const idle_rem = (last_activity + @as(i64, @intCast(idle))) - now;
+            const idle_rem = (last_activity + waitSpanMs(idle)) - now;
             if (idle_rem <= 0) return emitWaitResult(client.allocator, parsed.json, true, "idle", out_fd);
             wait_ms = @min(wait_ms, idle_rem);
         }
@@ -395,6 +418,63 @@ test "runEvents subscribes and streams NDJSON notifications verbatim" {
     var buf: [256]u8 = undefined;
     const n = try posix.read(out[0], &buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"pane_bell\"") != null);
+}
+
+test "capture --follow ends after the replay of an exited pane" {
+    const alloc = std.testing.allocator;
+    const pair = try sys.socketPair();
+    defer sys.close(pair[1]);
+    const out = try sys.pipe();
+    defer sys.close(out[0]);
+    defer sys.close(out[1]);
+
+    // The trailing line is only read by a loop that kept following.
+    try sys.sendAll(
+        pair[1],
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"paneId\":\"p1\",\"clientId\":\"c1\"," ++
+            "\"replayBase64\":\"cmVhZHkK\",\"exited\":true,\"generation\":1,\"replayEndOffset\":6}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"method\":\"pane_output\",\"params\":{\"pane_id\":\"p1\"," ++
+            "\"data_base64\":\"bW9yZQo=\",\"offset\":6,\"generation\":1}}\n",
+    );
+    _ = std.c.shutdown(pair[1], 1);
+    var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+    defer client.deinit();
+    try runCaptureFollow(&client, "p1", false, out[1]);
+
+    var buf: [64]u8 = undefined;
+    const n = try posix.read(out[0], &buf);
+    try std.testing.expectEqualStrings("ready\n", buf[0..n]);
+}
+
+test "send --stdin reports input past the limit and sends no Enter after it" {
+    const alloc = std.testing.allocator;
+    inline for (.{ .{ "abcd", false }, .{ "abcde", true } }) |case| {
+        const pair = try sys.socketPair();
+        defer sys.close(pair[1]);
+        const in = try sys.pipe();
+        defer sys.close(in[0]);
+        try sys.writeAll(in[1], case[0]);
+        sys.close(in[1]);
+        try sys.sendAll(
+            pair[1],
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n" ++
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n",
+        );
+        var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+        defer client.deinit();
+        const outcome = sendFromFdBounded(&client, "p1", in[0], true, 4);
+        if (case[1]) try std.testing.expectError(error.ReportedFailure, outcome) else try outcome;
+
+        var buf: [1024]u8 = undefined;
+        const n = try posix.read(pair[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "\"YWJjZA==\"") != null);
+        try std.testing.expectEqual(!case[1], std.mem.indexOf(u8, buf[0..n], "\"enter\":true") != null);
+    }
+}
+
+test "wait fallback spans stay in range for the largest timeout" {
+    try std.testing.expectEqual(@as(i64, 250), waitSpanMs(250));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i32)), waitSpanMs(std.math.maxInt(u64)));
 }
 
 test "waitFallback matches pattern from replay and handles exit" {

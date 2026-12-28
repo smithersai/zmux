@@ -442,6 +442,10 @@ export async function connectUnixSession(
       }
     } catch (err) {
       if (err instanceof FrameLimitError) {
+        // Frames completed before the oversized one are still valid.
+        for (const frame of err.completedFrames) {
+          session.handleLine(frame)
+        }
         session.handleProtocolError(
           new ZmuxProtocolError({
             message: err.message,
@@ -704,9 +708,15 @@ export async function connectWebSocketSession(
       })
   }
 
+  // Frames received before the socket closed may still be decoding, so let them
+  // settle their requests before failing whatever remains pending.
+  const closeAfterDrain = (reason: string, cause?: unknown) => {
+    void messageChain.then(() => session.handleClosed(reason, cause))
+  }
+
   const onError = (ev: unknown) => {
     detachListeners()
-    session.handleClosed(`WebSocket error on ${rawUrl}`, ev)
+    closeAfterDrain(`WebSocket error on ${rawUrl}`, ev)
   }
 
   const onWsClose = (ev: unknown) => {
@@ -718,7 +728,7 @@ export async function connectWebSocketSession(
       typeof (ev as { code: unknown }).code === "number"
         ? (ev as { code: number }).code
         : undefined
-    session.handleClosed(
+    closeAfterDrain(
       `WebSocket connection to ${rawUrl} closed${code !== undefined ? ` (code ${code})` : ""}`
     )
   }
@@ -796,6 +806,12 @@ export function invokeMemoryHandler(
     })
   }
   return fn(params, ctx)
+}
+
+export function trackSwitch(routes: Map<string, string>, notification: ZmuxNotification): void {
+  if (notification.method === "client_switched" && routes.has(notification.params.client_id)) {
+    routes.set(notification.params.client_id, notification.params.pane_id)
+  }
 }
 
 export function publishNotification(

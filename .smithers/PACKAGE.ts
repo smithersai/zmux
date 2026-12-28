@@ -39,6 +39,7 @@ const validatorInputs = [
   S.file("//scripts/install.sh"),
   S.file("//scripts/install.test.mjs"),
   S.file("//.github/workflows/ci.yml"),
+  S.file("//.github/workflows/release.yml"),
   S.file("//bench/baseline.json")
 ]
 

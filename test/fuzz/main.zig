@@ -22,6 +22,7 @@ comptime {
     _ = @import("socket_path.zig");
     _ = @import("pty.zig");
     _ = @import("vt.zig");
+    _ = @import("vt_model.zig");
     _ = @import("reactor.zig");
     _ = @import("cli.zig");
     _ = @import("c_api.zig");

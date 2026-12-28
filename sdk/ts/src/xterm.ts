@@ -244,7 +244,13 @@ export function attachXterm(
     const params = (rawParams ?? {}) as Record<string, unknown>;
     switch (method) {
       case "pane_output": {
-        const bytes = reconciler.applyOutput(params as unknown as PaneOutputParams);
+        const output = params as unknown as PaneOutputParams;
+        const gap = reconciler.detectOutputGap(output);
+        const bytes = reconciler.applyOutput(output);
+        if (gap) {
+          options.onDropped?.(gap);
+          if (disposed || socket !== ws) return;
+        }
         if (bytes.byteLength > 0) {
           terminal.write(bytes);
         }

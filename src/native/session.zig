@@ -363,6 +363,7 @@ pub const NativeSession = struct {
     pub const cellsJson = screen.cellsJson;
     pub const plainText = vt_bridge.plainText;
     pub const ansiRestore = vt_bridge.ansiRestore;
+    pub const ansiRestorePoint = vt_bridge.ansiRestorePoint;
     pub const semanticStatus = vt_bridge.semanticStatus;
     pub const scrollbackSliceSince = vt_bridge.scrollbackSliceSince;
     pub const scrollbackEndOffset = vt_bridge.scrollbackEndOffset;

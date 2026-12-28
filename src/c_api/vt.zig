@@ -37,7 +37,7 @@ pub const VtHandle = struct {
             .cols = cols,
             .scrollback_lines = max_scrollback,
         });
-        assert(term.rows() == rows and term.cols() == cols);
+        assert(term.rows() <= rows and term.cols() <= cols);
         handle.* = .{ .allocator = allocator, .term = term };
         return handle;
     }
@@ -60,7 +60,7 @@ pub const VtHandle = struct {
     pub fn resize(self: *VtHandle, rows: u16, cols: u16) Allocator.Error!void {
         assert(rows >= 1 and cols >= 1);
         try self.term.resize(rows, cols);
-        assert(self.term.rows() == rows and self.term.cols() == cols);
+        assert(self.term.rows() <= rows and self.term.cols() <= cols);
     }
 
     /// Render clean plain text without ANSI escapes.
@@ -98,6 +98,7 @@ pub const VtHandle = struct {
 };
 
 /// Allocate a new virtual terminal of `rows x cols` (`NULL` on invalid dimensions or OOM).
+/// Dimensions above 512 are clamped to 512.
 pub export fn zmux_vt_new(rows: u16, cols: u16, max_scrollback: usize) callconv(.c) ?*VtHandle {
     if (rows == 0 or cols == 0) return null;
     return VtHandle.create(c_alloc, rows, cols, max_scrollback) catch null;
@@ -118,7 +119,7 @@ pub export fn zmux_vt_feed(handle: ?*VtHandle, data: ?[*]const u8, len: usize) c
     return .ok;
 }
 
-/// Resize `handle` to `rows x cols`.
+/// Resize `handle` to `rows x cols`, clamping each to 512.
 pub export fn zmux_vt_resize(handle: ?*VtHandle, rows: u16, cols: u16) callconv(.c) VtStatus {
     const h = handle orelse return .err_invalid_arg;
     if (rows == 0 or cols == 0) return .err_invalid_arg;
@@ -229,4 +230,14 @@ test "zmux_vt_* C exports reject null handles and zero dimensions safely" {
     try std.testing.expectEqual(VtStatus.ok, zmux_vt_plain_text(h, 0, &out, &out_len));
     defer scrollback_impl.freeCString(out);
     try std.testing.expect(out != null and out_len >= 3);
+}
+
+test "oversized dimensions are clamped like the daemon's terminal" {
+    const h = zmux_vt_new(600, 700, 0) orelse return error.TestUnexpectedResult;
+    defer zmux_vt_free(h);
+    try std.testing.expectEqual(@as(u16, 512), h.term.rows());
+    try std.testing.expectEqual(@as(u16, 512), h.term.cols());
+    try std.testing.expectEqual(VtStatus.ok, zmux_vt_resize(h, 10, 65535));
+    try std.testing.expectEqual(@as(u16, 10), h.term.rows());
+    try std.testing.expectEqual(@as(u16, 512), h.term.cols());
 }

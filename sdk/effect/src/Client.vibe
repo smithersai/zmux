@@ -212,7 +212,7 @@ function acquireNotificationStream(
 }
 
 function buildClientService(transport: ZmuxTransportService): ZmuxClientService!! {
-  const clientReadOnlyRefs = Ref.make<ReadonlyMap<string, Ref.Ref<boolean>>>(new Map())
+  const localAttachments = Ref.make<ReadonlyMap<string, { readOnly: Ref.Ref<boolean>, output: OutputReconciler, eventPane: Ref.Ref<string> }>>(new Map())
 
   function rpc<A, I>(
     method: string,
@@ -225,23 +225,25 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
   }
 
   function updateLocalReadOnly(clientId: string, readOnly: boolean): void!! {
-    const refs = Ref.get(clientReadOnlyRefs)
+    const refs = Ref.get(localAttachments)
     const ref = refs.get(clientId)
     if (ref !== undefined) {
-      Ref.set(ref, readOnly)
+      Ref.set(ref.readOnly, readOnly)
     }
   }
 
-  function registerReadOnlyRef(clientId: string, ref: Ref.Ref<boolean>): void!! {
-    Ref.update(clientReadOnlyRefs, (prev) => {
+  function registerAttachment(clientId: string, readOnly: Ref.Ref<boolean>, output: OutputReconciler, eventPane: Ref.Ref<string>): void!! {
+    sync((routes, key, pane) => { routes?.set(key, pane) }, transport.inputRoutes, clientId, output.paneId)
+    Ref.update(localAttachments, (prev) => {
       const next = new Map(prev)
-      next.set(clientId, ref)
+      next.set(clientId, { readOnly, output, eventPane })
       return next
     })
   }
 
-  function unregisterReadOnlyRef(clientId: string): void!! {
-    Ref.update(clientReadOnlyRefs, (prev) => {
+  function unregisterAttachment(clientId: string): void!! {
+    sync((routes, key) => { routes?.delete(key) }, transport.inputRoutes, clientId)
+    Ref.update(localAttachments, (prev) => {
       const next = new Map(prev)
       next.delete(clientId)
       return next
@@ -443,12 +445,24 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
 
     detachClient(clientId) {
       const res = rpc("client.detach", OkResult, { clientId }, { clientId })
-      unregisterReadOnlyRef(clientId)
+      unregisterAttachment(clientId)
       return res
     },
 
     switchClient(clientId, target) {
-      return rpc("client.switch", MuxSnapshot, { clientId, paneId: target }, { clientId, target })
+      const snapshot = rpc("client.switch", MuxSnapshot, { clientId, paneId: target }, { clientId, target })
+      // The requesting socket does not receive a client_switched notification.
+      const refs = Ref.get(localAttachments)
+      const local = refs.get(clientId)
+      const current = snapshot.clients.find((client) => client.id === clientId)
+      if (local !== undefined && current !== undefined) {
+        Ref.set(local.eventPane, current.paneId)
+        sync((r, paneId, routes, key) => {
+          r.switchPane(paneId)
+          routes?.set(key, paneId)
+        }, local.output, current.paneId, transport.inputRoutes, clientId)
+      }
+      return snapshot
     },
 
     subscribeEvents(panes) {
@@ -456,10 +470,11 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
     },
 
     attach(target, opts) {
-      // Subscribe to transport notifications BEFORE calling `client.attach` so no
-      // output or lifecycle events arriving immediately after attach are missed.
+      // Buffer output before client.attach. Events can opt out of the second backlog.
       const outputNotificationStream = acquireNotificationStream(transport)
-      const eventNotificationStream = acquireNotificationStream(transport)
+      const eventNotificationStream = opts?.bufferEvents === false
+        ? transport.notifications
+        : acquireNotificationStream(transport)
 
       const attachParams: Record<string, unknown> = { paneId: target }
       if (opts?.rows !== undefined) attachParams.rows = opts.rows
@@ -474,14 +489,13 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
       const attached = Effect.acquireRelease(
         () => rpc("client.attach", AttachResult, attachParams, { target }),
         (res) => {
-          unregisterReadOnlyRef(res.clientId)
+          unregisterAttachment(res.clientId)
           transport.request("client.detach", { clientId: res.clientId }, { clientId: res.clientId }) catch () => undefined
         }
       )
 
       const initialReadOnly = attached.readOnly ?? opts?.readOnly ?? false
       const readOnlyRef = Ref.make(initialReadOnly)
-      registerReadOnlyRef(attached.clientId, readOnlyRef)
 
       const replayBytes = sync((b64) => decodeBase64(b64), attached.replayBase64)
 
@@ -492,9 +506,18 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
         attached.replayEndOffset
       )
 
+      const eventPane = Ref.make(attached.paneId)
+      registerAttachment(attached.clientId, readOnlyRef, reconciler, eventPane)
+
       const liveOutput = outputNotificationStream
         .takeUntil((n) => isDetachedForClient(n, attached.clientId), { excludeLast: true })
         .mapEffect((n) => {
+          if (n.method === "client_switched" && n.params.client_id === attached.clientId) {
+            return sync((r, params) => {
+              r.switchPane(params.pane_id, params.generation, params.replayEndOffset ?? params.replay_end_offset ?? null)
+              return decodeBase64(params.replayBase64 ?? params.replay_base64 ?? "")
+            }, reconciler, n.params)
+          }
           if (n.method === "pane_output") {
             return sync((r, params) => r.applyOutput(params), reconciler, n.params)
           }
@@ -515,18 +538,28 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
           ? Stream.concat(Stream.make(replayBytes), liveOutput)
           : liveOutput
 
-      const paneEvents = eventNotificationStream.filter((n) =>
-        isNotificationForAttachment(n, attached.paneId, attached.sessionId, attached.clientId)
-      )
+      // Remote switches update input immediately, even when output consumption lags.
+      function inputPaneId(): string {
+        return transport.inputRoutes?.get(attached.clientId) ?? reconciler.paneId
+      }
+
+      // A buffered events consumer may be ahead of or behind output.
+      const paneEvents = eventNotificationStream.filterEffect((n) => {
+        if (n.method === "client_switched" && n.params.client_id === attached.clientId) {
+          Ref.set(eventPane, n.params.pane_id)
+        }
+        const paneId = opts?.bufferEvents === false ? inputPaneId() : Ref.get(eventPane)
+        return isNotificationForAttachment(n, paneId, attached.sessionId, attached.clientId)
+      })
 
       function assertWritable(method: string): void!ZmuxPermissionError {
         const ro = Ref.get(readOnlyRef)
         if (ro) {
           throw new ZmuxPermissionError({
-            message: `Client "${attached.clientId}" is read-only and cannot invoke "${method}" on pane "${attached.paneId}"`,
+            message: `Client "${attached.clientId}" is read-only and cannot invoke "${method}" on pane "${inputPaneId()}"`,
             method,
             clientId: attached.clientId,
-            target: attached.paneId
+            target: inputPaneId()
           })
         }
       }
@@ -552,15 +585,15 @@ function buildClientService(transport: ZmuxTransportService): ZmuxClientService!
         events: paneEvents,
         write(data) {
           assertWritable("session.send")
-          return serviceImpl.send(attached.paneId, data)
+          return serviceImpl.send(inputPaneId(), data)
         },
         sendKey(key) {
           assertWritable("session.sendKey")
-          return serviceImpl.sendKey(attached.paneId, key)
+          return serviceImpl.sendKey(inputPaneId(), key)
         },
         resize(cols, rows) {
           assertWritable("session.resize")
-          return serviceImpl.resize(attached.paneId, cols, rows)
+          return serviceImpl.resize(inputPaneId(), cols, rows)
         },
         setReadOnly(readOnly) {
           return serviceImpl.setClientMode(attached.clientId, { readOnly })

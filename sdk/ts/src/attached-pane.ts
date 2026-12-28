@@ -1,4 +1,4 @@
-import { ZmuxError, ZmuxRpcError, ZmuxTimeoutError } from "./errors.ts";
+import { ZmuxConnectionError, ZmuxError, ZmuxRpcError, ZmuxTimeoutError } from "./errors.ts";
 import { decodeBase64, encodeBase64 } from "./framing.ts";
 import type {
   AttachResult,
@@ -95,6 +95,8 @@ export interface ZmuxPaneTransport {
   sendKey(params: SessionSendKeyParams): Promise<OkResult>;
   resizeSession(params: SessionResizeParams): Promise<OkResult>;
   onNotification(listener: (notification: ZmuxNotification) => void): () => void;
+  /** Optional close signal. Without it, panes cannot notice a lost connection. */
+  onClose?(listener: (err?: Error) => void): () => void;
 }
 
 /**
@@ -147,6 +149,21 @@ export class PaneStreamReconciler {
         resumeOffset: result.replayStartOffset,
         generation: this.generation,
       },
+    };
+  }
+
+  /**
+   * Report bytes missing between the cursor and a live output frame. Call before
+   * `applyOutput`, which advances the cursor past the gap.
+   */
+  detectOutputGap(params: PaneOutputParams): DroppedOutputEvent | null {
+    if (params.pane_id !== this.paneId || params.generation !== this.generation) return null;
+    if (this.nextOffset === null || params.offset <= this.nextOffset) return null;
+    return {
+      paneId: this.paneId,
+      droppedBytes: params.offset - this.nextOffset,
+      resumeOffset: params.offset,
+      generation: this.generation,
     };
   }
 
@@ -219,6 +236,16 @@ interface OutputIteratorState {
 
 const MAX_RETAINED_TEXT_CHARS = 2 * 1024 * 1024;
 
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 export class AttachedPane {
   private readonly transport: ZmuxPaneTransport;
   private readonly reconciler = new PaneStreamReconciler();
@@ -234,8 +261,10 @@ export class AttachedPane {
     detached: new Set(),
   };
   private readonly iterators = new Set<OutputIteratorState>();
+  private readonly waiters = new Map<(reason: Error) => void, (text: string) => void>();
   private unsubscribeTransport: (() => void) | null = null;
   private retainedText = "";
+  private endReason: Error | null = null;
   private replayData: Uint8Array = new Uint8Array(0);
   private _clientId = "";
   private _sessionId = "";
@@ -314,7 +343,7 @@ export class AttachedPane {
     return this._detached;
   }
 
-  /** Decoded bytes from the initial attach replay. */
+  /** Decoded bytes from the initial attach replay, plus output received before attach returned. */
   get replayBytes(): Uint8Array {
     return this.replayData;
   }
@@ -349,7 +378,7 @@ export class AttachedPane {
         const state: OutputIteratorState = {
           queue: [],
           waiting: null,
-          done: pane._disposed || pane._detached,
+          done: pane._disposed || pane._detached || pane.endReason !== null,
         };
         if (includeReplay && pane.replayData.byteLength > 0) {
           state.queue.push(pane.replayData);
@@ -464,18 +493,21 @@ export class AttachedPane {
       );
     }
 
+    if (this.endReason !== null) {
+      return Promise.reject(this.endReason);
+    }
+
     return new Promise<WaitForResult>((resolve, reject) => {
       let settled = false;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
-      const waitDecoder = new TextDecoder("utf-8", { fatal: false });
 
       const cleanup = () => {
         if (timeoutTimer !== null) clearTimeout(timeoutTimer);
         if (idleTimer !== null) clearTimeout(idleTimer);
-        offData();
         offExited();
         offDetached();
+        this.waiters.delete(finishReject);
         signal?.removeEventListener("abort", onAbort);
       };
 
@@ -507,9 +539,7 @@ export class AttachedPane {
         );
       };
 
-      const offData = this.on("data", (chunk) => {
-        if (chunk.byteLength === 0) return;
-        const decoded = waitDecoder.decode(chunk, { stream: true });
+      const onText = (decoded: string) => {
         if (decoded.length > 0) {
           windowText += decoded;
           if (windowText.length > MAX_RETAINED_TEXT_CHARS) {
@@ -529,7 +559,7 @@ export class AttachedPane {
           }
         }
         resetIdle();
-      });
+      };
 
       const offExited = this.on("exited", (ev) => {
         if (exit) {
@@ -545,6 +575,7 @@ export class AttachedPane {
       const offDetached = this.on("detached", (ev) => {
         finishReject(new ZmuxError(`pane detached while waiting (${ev.reason})`));
       });
+      this.waiters.set(finishReject, onText);
 
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
@@ -567,7 +598,7 @@ export class AttachedPane {
         await this.transport.detach({ clientId: id });
       }
     } finally {
-      this.closeIterators();
+      this.endStream(new ZmuxError("pane detached locally"));
       this.unsubscribeTransport?.();
       this.unsubscribeTransport = null;
     }
@@ -593,9 +624,10 @@ export class AttachedPane {
     }
 
     this.unsubscribeTransport?.();
+    this.endReason = null;
     const buffered: ZmuxNotification[] = [];
     let ready = false;
-    this.unsubscribeTransport = this.transport.onNotification((n) => {
+    this.subscribeTransport((n) => {
       if (!ready) buffered.push(n);
       else this.handleNotification(n);
     });
@@ -619,16 +651,18 @@ export class AttachedPane {
 
     let result: AttachResult;
     try {
-      result = await this.transport.attach(resumeParams);
-    } catch (err) {
-      if (err instanceof ZmuxRpcError && err.kind === "invalid_params") {
-        // Fallback cleanly for strict v0.4.0 daemons rejecting additive params.
+      try {
+        result = await this.transport.attach(resumeParams);
+      } catch (err) {
+        if (!(err instanceof ZmuxRpcError && err.kind === "invalid_params")) throw err;
+        // Strict v0.4.0 daemons reject the additive resume parameters.
         result = await this.transport.attach(baseParams);
-      } else {
-        this.unsubscribeTransport?.();
-        this.unsubscribeTransport = null;
-        throw err;
       }
+    } catch (err) {
+      this.unsubscribeTransport?.();
+      this.unsubscribeTransport = null;
+      this.endStream(err instanceof Error ? err : new ZmuxError(String(err)));
+      throw err;
     }
 
     this._detached = false;
@@ -645,7 +679,7 @@ export class AttachedPane {
     this._disposed = true;
     this.unsubscribeTransport?.();
     this.unsubscribeTransport = null;
-    this.closeIterators();
+    this.endStream(new ZmuxError("AttachedPane disposed"));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -660,7 +694,7 @@ export class AttachedPane {
     const buffered: ZmuxNotification[] = [];
     let ready = false;
 
-    this.unsubscribeTransport = this.transport.onNotification((notification) => {
+    this.subscribeTransport((notification) => {
       if (!ready) buffered.push(notification);
       else this.handleNotification(notification);
     });
@@ -676,9 +710,32 @@ export class AttachedPane {
 
     this.applyAttachResult(result, true);
     ready = true;
+    // Nobody can be listening yet, so keep early output with the replay.
+    const early = [this.replayData];
+    const offData = this.on("data", (bytes) => early.push(bytes));
     for (const queued of buffered) {
       this.handleNotification(queued);
     }
+    offData();
+    if (early.length > 1) this.replayData = concatBytes(early);
+  }
+
+  private subscribeTransport(listener: (notification: ZmuxNotification) => void): void {
+    const offNotification = this.transport.onNotification(listener);
+    const offClose = this.transport.onClose?.((err) => {
+      this.endStream(new ZmuxConnectionError("zmux connection closed", { cause: err }));
+    });
+    this.unsubscribeTransport = () => {
+      offNotification();
+      offClose?.();
+    };
+  }
+
+  /** Finish output iterators and reject pending waits once no more output can arrive. */
+  private endStream(reason: Error): void {
+    this.endReason ??= reason;
+    for (const reject of this.waiters.keys()) reject(reason);
+    this.closeIterators();
   }
 
   private applyAttachResult(result: AttachResult, isInitial: boolean): void {
@@ -692,7 +749,10 @@ export class AttachedPane {
     this._exitCode = result.exitCode;
     this._signal = result.signal;
 
+    const changedStream = this.reconciler.paneId !== result.paneId ||
+      this.reconciler.generation !== result.generation;
     const { bytes, dropped } = this.reconciler.applyAttach(result);
+    if (changedStream || dropped) this.decoder.decode();
     if (isInitial) {
       this.replayData = bytes;
     }
@@ -710,7 +770,12 @@ export class AttachedPane {
   private handleNotification(notification: ZmuxNotification): void {
     switch (notification.method) {
       case "pane_output": {
+        const gap = this.reconciler.detectOutputGap(notification.params);
         const bytes = this.reconciler.applyOutput(notification.params);
+        if (gap) {
+          this.decoder.decode();
+          this.emit("dropped", gap);
+        }
         if (bytes.byteLength > 0) {
           this.appendRetainedText(bytes);
           this.deliverData(bytes);
@@ -719,7 +784,10 @@ export class AttachedPane {
       }
       case "pane_output_dropped": {
         const dropped = this.reconciler.applyDropped(notification.params);
-        if (dropped) this.emit("dropped", dropped);
+        if (dropped) {
+          this.decoder.decode();
+          this.emit("dropped", dropped);
+        }
         break;
       }
       case "session_exited": {
@@ -741,6 +809,7 @@ export class AttachedPane {
       case "pane_respawned": {
         const p: PaneRespawnedParams = notification.params;
         if (!this.reconciler.applyRespawned(p)) return;
+        this.decoder.decode();
         this._exited = false;
         this._exitCode = null;
         this._signal = null;
@@ -755,6 +824,7 @@ export class AttachedPane {
         const p: ClientSwitchedParams = notification.params;
         if (p.client_id !== this._clientId) return;
         const switched = this.reconciler.applySwitched(p);
+        this.decoder.decode();
         this._exited = false;
         this._exitCode = null;
         this._signal = null;
@@ -775,7 +845,7 @@ export class AttachedPane {
         if (p.client_id !== this._clientId) return;
         this._detached = true;
         this.emit("detached", { clientId: p.client_id, reason: p.reason });
-        this.closeIterators();
+        this.endStream(new ZmuxError(`pane detached (${p.reason})`));
         break;
       }
       default:
@@ -785,11 +855,12 @@ export class AttachedPane {
 
   private appendRetainedText(bytes: Uint8Array): void {
     const chunk = this.decoder.decode(bytes, { stream: true });
-    if (chunk.length === 0) return;
     this.retainedText += chunk;
     if (this.retainedText.length > MAX_RETAINED_TEXT_CHARS) {
       this.retainedText = this.retainedText.slice(this.retainedText.length - MAX_RETAINED_TEXT_CHARS);
     }
+    // Decode once across wait boundaries, before a data callback can trigger another frame.
+    for (const onText of this.waiters.values()) onText(chunk);
   }
 
   private deliverData(bytes: Uint8Array): void {

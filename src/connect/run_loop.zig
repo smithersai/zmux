@@ -239,6 +239,7 @@ const RunLoop = struct {
             error.WouldBlock => 0,
             else => return err,
         };
+        terminal.noteHostOutput(bytes[self.output_sent..][0..n]);
         self.output_sent += n;
         assert(self.output_sent <= bytes.len);
         if (self.output_sent == bytes.len) {

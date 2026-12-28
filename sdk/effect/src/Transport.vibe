@@ -20,6 +20,7 @@ import {
   connectUnixSession,
   connectWebSocketSession,
   invokeMemoryHandler,
+  trackSwitch,
   publishNotification,
   shutdownNotificationPubSub,
   type DriverRequestOptions,
@@ -42,6 +43,8 @@ export interface ZmuxTransportService {
     params?: Readonly<Record<string, unknown>>,
     options?: ZmuxRequestOptions
   ): unknown!ZmuxTransportError
+  /** Current input route for each locally registered attachment. */
+  inputRoutes?: Map<string, string>
   notifications: Stream.Stream<ZmuxNotification>
   subscribeNotifications?: () => PubSub.Subscription<ZmuxNotification>!!Scope.Scope
 }
@@ -60,6 +63,7 @@ export interface MemoryTransportHandle {
 }
 
 function wrapWireSession(
+  inputRoutes: Map<string, string>,
   session: RpcWireSession,
   pubsub: PubSub.PubSub<ZmuxNotification>
 ): ZmuxTransportService {
@@ -74,6 +78,7 @@ function wrapWireSession(
         options
       )
     },
+    inputRoutes,
     notifications: Stream.fromPubSub(pubsub),
     subscribeNotifications() {
       return PubSub.subscribe(pubsub)
@@ -85,6 +90,7 @@ function makeUnixTransport(
   socketPath?: string,
   options?: UnixTransportOptions
 ): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
+  const inputRoutes = sync(() => new Map<string, string>())
   const pubsub = Effect.acquireRelease(
     () => PubSub.unbounded<ZmuxNotification>(),
     (ps) => PubSub.shutdown(ps)
@@ -92,11 +98,12 @@ function makeUnixTransport(
   const session = Effect.acquireRelease(
     () =>
       try(
-        async (sp, opts, ps) =>
+        async (sp, opts, ps, routes) =>
           connectUnixSession(
             sp,
             opts,
             (n) => {
+              trackSwitch(routes, n)
               publishNotification(ps, n)
             },
             () => {
@@ -106,7 +113,8 @@ function makeUnixTransport(
         (err) => coerceConnectError(err, socketPath),
         socketPath,
         options,
-        pubsub
+        pubsub,
+        inputRoutes
       ),
     (s) => {
       sync((sess) => {
@@ -114,13 +122,14 @@ function makeUnixTransport(
       }, s)
     }
   )
-  return wrapWireSession(session, pubsub)
+  return wrapWireSession(inputRoutes, session, pubsub)
 }
 
 function makeWebSocketTransport(
   url: string,
   options?: WebSocketTransportOptions
 ): ZmuxTransportService!(ZmuxConnectionError | ZmuxTimeoutError)!Scope.Scope {
+  const inputRoutes = sync(() => new Map<string, string>())
   const pubsub = Effect.acquireRelease(
     () => PubSub.unbounded<ZmuxNotification>(),
     (ps) => PubSub.shutdown(ps)
@@ -128,11 +137,12 @@ function makeWebSocketTransport(
   const session = Effect.acquireRelease(
     () =>
       try(
-        async (u, opts, ps) =>
+        async (u, opts, ps, routes) =>
           connectWebSocketSession(
             u,
             opts,
             (n) => {
+              trackSwitch(routes, n)
               publishNotification(ps, n)
             },
             () => {
@@ -142,7 +152,8 @@ function makeWebSocketTransport(
         (err) => coerceConnectError(err, url),
         url,
         options,
-        pubsub
+        pubsub,
+        inputRoutes
       ),
     (s) => {
       sync((sess) => {
@@ -150,12 +161,13 @@ function makeWebSocketTransport(
       }, s)
     }
   )
-  return wrapWireSession(session, pubsub)
+  return wrapWireSession(inputRoutes, session, pubsub)
 }
 
 function makeMemoryHandle(
   handlers: MemoryHandlers
 ): MemoryTransportHandle!!Scope.Scope {
+  const inputRoutes = sync(() => new Map<string, string>())
   const pubsub = Effect.acquireRelease(
     () => PubSub.unbounded<ZmuxNotification>(),
     (ps) => PubSub.shutdown(ps)
@@ -163,6 +175,7 @@ function makeMemoryHandle(
   const recorded = Ref.make<ReadonlyArray<RecordedMemoryRequest>>([])
 
   const emitSync = (notification: ZmuxNotification): void => {
+    trackSwitch(inputRoutes, notification)
     publishNotification(pubsub, notification)
   }
 
@@ -228,6 +241,7 @@ function makeMemoryHandle(
       }
       return raw
     },
+    inputRoutes,
     notifications: Stream.fromPubSub(pubsub),
     subscribeNotifications() {
       return PubSub.subscribe(pubsub)
@@ -238,6 +252,7 @@ function makeMemoryHandle(
     transport,
     layer: Layer.succeed(ZmuxTransport, transport),
     emit(notification) {
+      sync((routes, n) => trackSwitch(routes, n), inputRoutes, notification)
       return PubSub.publish(pubsub, notification)
     },
     requests: Ref.get(recorded),

@@ -62,6 +62,11 @@ pub const Recorder = struct {
     frames: std.ArrayList(Frame) = .empty,
     file_path: ?[]u8 = null,
     file_fd: sys.fd_t = -1,
+    /// Set once an event did not fit in the file, so later ones cannot leave a gap.
+    file_full: bool = false,
+    /// Start of a UTF-8 sequence the last chunk cut off, held for the next chunk.
+    partial: [3]u8 = undefined,
+    partial_len: usize = 0,
 
     /// Release all retained frames, path memory, and any open file descriptor.
     pub fn deinit(self: *Recorder, allocator: Allocator) void {
@@ -124,6 +129,8 @@ pub const Recorder = struct {
         if (self.file_path) |old| allocator.free(old);
         self.file_path = owned_path;
         self.file_fd = fd;
+        self.file_full = false;
+        self.partial_len = 0;
         self.active = true;
         self.started_mono_ns = mono_ns;
         self.started_at_ms = now_ms;
@@ -142,16 +149,28 @@ pub const Recorder = struct {
     }
 
     /// Record one output chunk under the session mutex. Drops oldest ring frames
-    /// when `max_bytes` or `max_ring_frames` would be exceeded.
+    /// when `max_bytes` or `max_ring_frames` would be exceeded. Events are JSON
+    /// text, so a character split across two chunks is recorded with the second.
     pub fn recordChunk(self: *Recorder, allocator: Allocator, io: std.Io, data: []const u8) void {
         if (!self.active or data.len == 0) return;
+        const joined = std.mem.concat(allocator, u8, &.{ self.partial[0..self.partial_len], data }) catch |err| {
+            log.debug("recording_chunk_oom", .{ .err = err });
+            return;
+        };
+        defer allocator.free(joined);
+        const held = incompleteUtf8Tail(joined);
+        const whole = joined[0 .. joined.len - held];
+        @memcpy(self.partial[0..held], joined[whole.len..]);
+        self.partial_len = held;
+        if (whole.len == 0) return;
+
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const rel_ns: u64 = if (now_ns > self.started_mono_ns) @intCast(now_ns - self.started_mono_ns) else 0;
 
         if (self.file_fd >= 0) {
-            self.writeFrameToFile(allocator, rel_ns, data);
+            self.writeFrameToFile(allocator, rel_ns, whole);
         }
-        self.appendRingFrame(allocator, rel_ns, data);
+        self.appendRingFrame(allocator, rel_ns, whole);
     }
 
     fn appendRingFrame(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) void {
@@ -179,12 +198,15 @@ pub const Recorder = struct {
 
     fn writeFrameToFile(self: *Recorder, allocator: Allocator, rel_ns: u64, data: []const u8) void {
         assert(self.file_fd >= 0);
-        if (self.bytes_written >= self.max_bytes) return;
+        if (self.file_full) return;
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
         writeEventLine(&out.writer, rel_ns, data) catch return;
         const line = out.written();
-        if (self.bytes_written + line.len > self.max_bytes) return;
+        if (self.bytes_written + line.len > self.max_bytes) {
+            self.file_full = true;
+            return;
+        }
         sys.writeAll(self.file_fd, line) catch |err| {
             log.warn("recording_file_write_failed", .{ .err = err });
             self.closeFile();
@@ -250,6 +272,18 @@ fn statusLocked(self: *const NativeSession, allocator: Allocator) !RecordStatus 
     };
 }
 
+/// Length of the unfinished UTF-8 sequence at the end of `bytes`, or 0.
+fn incompleteUtf8Tail(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= @min(bytes.len, 3)) : (back += 1) {
+        const byte = bytes[bytes.len - back];
+        if (byte & 0xc0 == 0x80) continue;
+        const need = std.unicode.utf8ByteSequenceLength(byte) catch return 0;
+        return if (need > back) back else 0;
+    }
+    return 0;
+}
+
 fn openRecordingFile(path: []const u8) !sys.fd_t {
     const flags: std.c.O = .{
         .ACCMODE = .WRONLY,
@@ -305,6 +339,68 @@ test "Recorder captures bounded frames and exports valid asciicast v2 NDJSON" {
     defer ev1.deinit();
     try std.testing.expectEqualStrings("o", ev1.value.array.items[1].string);
     try std.testing.expectEqualStrings("hello\r\n", ev1.value.array.items[2].string);
+}
+
+test "Recorder keeps characters split across output chunks" {
+    const allocator = std.testing.allocator;
+    const text = "a\u{e9}\u{4e2d}\u{1f600}z";
+    for (1..text.len) |size| {
+        var rec: Recorder = .{};
+        defer rec.deinit(allocator);
+        try rec.start(allocator, std.testing.io, 24, 80, .{});
+        var chunks = std.mem.window(u8, text, size, size);
+        while (chunks.next()) |chunk| rec.recordChunk(allocator, std.testing.io, chunk);
+        rec.stop();
+
+        const cast = try rec.exportAsciicast(allocator);
+        defer allocator.free(cast);
+        var played: std.ArrayList(u8) = .empty;
+        defer played.deinit(allocator);
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cast, "\n"), '\n');
+        _ = lines.next();
+        while (lines.next()) |line| {
+            var event = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer event.deinit();
+            try played.appendSlice(allocator, event.value.array.items[2].string);
+        }
+        try std.testing.expectEqualStrings(text, played.items);
+        try std.testing.expectEqual(@as(u64, text.len), rec.bytes_written);
+    }
+}
+
+test "Recorder passes invalid UTF-8 through without holding it back" {
+    try std.testing.expectEqual(@as(usize, 0), incompleteUtf8Tail(""));
+    try std.testing.expectEqual(@as(usize, 0), incompleteUtf8Tail("ok"));
+    try std.testing.expectEqual(@as(usize, 0), incompleteUtf8Tail("\xff"));
+    try std.testing.expectEqual(@as(usize, 0), incompleteUtf8Tail("\x80\x80\x80\x80"));
+    try std.testing.expectEqual(@as(usize, 0), incompleteUtf8Tail("\xe4\xb8\xad"));
+    try std.testing.expectEqual(@as(usize, 2), incompleteUtf8Tail("x\xe4\xb8"));
+    try std.testing.expectEqual(@as(usize, 3), incompleteUtf8Tail("\xf0\x9f\x98"));
+}
+
+test "Recorder stops the file at max_bytes instead of skipping events" {
+    const allocator = std.testing.allocator;
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zmux-rec-cap-{d}.cast", .{std.c.getpid()});
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, path) catch |err| {
+        log.debug("test_rec_delete_failed", .{ .err = err });
+    };
+    var rec: Recorder = .{};
+    defer rec.deinit(allocator);
+    try rec.start(allocator, std.testing.io, 24, 80, .{ .path = path, .max_bytes = 160 });
+    rec.recordChunk(allocator, std.testing.io, "first");
+    const kept = rec.bytes_written;
+    rec.recordChunk(allocator, std.testing.io, &@as([200]u8, @splat('x')));
+    rec.recordChunk(allocator, std.testing.io, "tail");
+    rec.stop();
+    try std.testing.expectEqual(kept, rec.bytes_written);
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+    defer file.close(std.testing.io);
+    var file_buf: [512]u8 = undefined;
+    const n = try file.readPositionalAll(std.testing.io, &file_buf, 0);
+    try std.testing.expect(std.mem.indexOf(u8, file_buf[0..n], "first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, file_buf[0..n], "tail") == null);
 }
 
 test "NativeSession streams asciicast v2 recording to file and in-memory ring" {

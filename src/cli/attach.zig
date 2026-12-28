@@ -81,14 +81,17 @@ pub fn attachSession(allocator: std.mem.Allocator, io: std.Io, opts: AttachOptio
     defer attached.deinit(allocator);
 
     const setup = connect_terminal.enterTerminalGuarded(stdin_fd, stdout_fd, is_tty);
-    defer connect_terminal.leaveTerminal();
+    // `zmux ssh` may resume mid-stream, so it restores the pane's modes itself
+    // once it stops retrying.
+    const leave = if (opts.report_outcome) &connect_terminal.leaveTerminal else &connect_terminal.releaseTerminal;
+    defer leave();
     try setup;
 
     try connect_terminal.replayScrollback(allocator, attached.result(), stdout_fd);
     if (!opts.read_only and attachExited(attached)) {
         try respawnIfExited(&client, &attached, opts, size, stdout_fd);
         if (attachExited(attached)) {
-            connect_terminal.leaveTerminal();
+            leave();
             if (opts.report_outcome) try help.stderrWrite(io, "session ended\n");
             return .{ .outcome = .session_ended };
         }
@@ -115,7 +118,7 @@ pub fn attachSession(allocator: std.mem.Allocator, io: std.Io, opts: AttachOptio
         opts.read_only,
         !is_tty,
     );
-    connect_terminal.leaveTerminal();
+    leave();
     if (opts.report_outcome) try reportOutcome(io, outcome);
     return .{
         .outcome = outcome,
@@ -297,6 +300,7 @@ const TrackedLoop = struct {
     sent_out: usize = 0,
     eof_outcome: ?connect_events.RunOutcome = null,
     stdin_eof: bool = false,
+    quiet_until: ?i64 = null,
     resize_pending: bool,
     stdin_unpoll: bool,
     stdout_unpoll: bool,
@@ -310,10 +314,12 @@ const TrackedLoop = struct {
         assert(self.sent_out == 0 or self.pending_out != null);
         if (self.pending_out == null) {
             try drainBuffered(self.allocator, self.client, self.state, &self.pending_out, &self.eof_outcome);
+            if (self.pending_out != null) self.quiet_until = null;
         }
         if (self.eof_outcome) |out| {
             if (self.pending_out == null and (out != .detached or self.outbound.pending().len == 0)) return out;
         }
+        if (try self.pipeOutcome()) |out| return out;
         if (!self.read_only and self.resize_pending and self.eof_outcome == null) {
             self.resize_pending = false;
             try maybeQueueResize(self.allocator, self.state, &self.outbound, self.stdout_fd, self.stdin_fd);
@@ -322,8 +328,24 @@ const TrackedLoop = struct {
         return self.pollAndService();
     }
 
+    /// After piped stdin ends, leave once every `session.send` is acknowledged and
+    /// the pane stays quiet. A read-only attach ignores stdin, so it keeps following.
+    fn pipeOutcome(self: *TrackedLoop) !?connect_events.RunOutcome {
+        const now = sys.monotonicMs();
+        if (self.state.pending_sends.count() != 0) {
+            if (now < self.state.send_reply_deadline) return null;
+            return help.diagnostic(self.client.io, "timed out waiting for session.send replies", .{});
+        }
+        if (!self.stdin_eof or self.read_only) return null;
+        if (self.pending_out != null or self.outbound.pending().len != 0) return null;
+        const quiet_until = self.quiet_until orelse now + connect_wire.pipe_quiet_ms;
+        self.quiet_until = quiet_until;
+        return if (now >= quiet_until) .exited else null;
+    }
+
     fn pollAndService(self: *TrackedLoop) !?connect_events.RunOutcome {
         const want_in = !self.stdin_eof and self.eof_outcome == null and
+            self.state.pending_sends.count() < connect_wire.max_pending_sends and
             self.outbound.pending().len < connect_wire.outbound_max / 2;
         const want_out = self.pending_out != null;
         const sock_ev: i16 = (if (self.pending_out == null and self.eof_outcome == null)
@@ -406,6 +428,7 @@ fn flushStdout(
         error.WouldBlock => 0,
         else => return err,
     };
+    connect_terminal.noteHostOutput(bytes[sent_out.*..][0..n]);
     sent_out.* += n;
     assert(sent_out.* <= bytes.len);
     if (sent_out.* == bytes.len) {
@@ -471,7 +494,13 @@ fn stepStdin(
             const chord = if (detach_key) |k| std.mem.indexOfScalar(u8, bytes, k) else null;
             const input = bytes[0 .. chord orelse bytes.len];
             if (!read_only and input.len > 0) {
+                const send_id = state.next_id;
                 try state.queueSend(allocator, outbound, input);
+                if (piped) {
+                    if (state.pending_sends.count() == 0)
+                        state.send_reply_deadline = sys.monotonicMs() + connect_wire.send_reply_timeout_ms;
+                    try state.pending_sends.put(allocator, send_id, {});
+                }
             }
             if (chord != null) {
                 try state.queue(allocator, outbound, "client.detach", .{ .clientId = state.client_id });
@@ -529,4 +558,53 @@ test "runTrackedLoop updates generation and next_offset and enforces read-only d
     defer alloc.free(sent);
     // Read-only must NOT have sent session.send for "ignored", only client.detach!
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"client.detach\"") != null);
+}
+
+test "piped stdin EOF ends the attach after the send is acknowledged and output is written" {
+    const alloc = std.testing.allocator;
+    const pair = try sys.socketPair();
+    defer sys.close(pair[1]);
+    const in_pipe = try sys.pipe();
+    defer sys.close(in_pipe[0]);
+    const out_pipe = try sys.pipe();
+    defer sys.close(out_pipe[0]);
+    defer sys.close(out_pipe[1]);
+    try sys.writeAll(in_pipe[1], "input");
+    sys.close(in_pipe[1]);
+
+    var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+    defer client.deinit();
+    var state: connect_events.RunState = .{
+        .pane_id = "p1",
+        .client_id = "c1",
+        .generation = 3,
+        .next_offset = 10,
+    };
+    defer state.pending_sends.deinit(alloc);
+
+    const Daemon = struct {
+        fn serve(fd: posix.fd_t, send_id: u32) !void {
+            var reader = @import("../rpc_line_reader.zig").LineReader{};
+            defer reader.deinit();
+            while (true) {
+                const line = try reader.readLineAlloc(alloc, fd, 4096);
+                defer alloc.free(line);
+                if (std.mem.indexOf(u8, line, "session.send") != null) break;
+            }
+            var buf: [256]u8 = undefined;
+            try sys.sendAll(fd, try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true}}}}\n" ++
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"pane_output\",\"params\":" ++
+                "{{\"pane_id\":\"p1\",\"data_base64\":\"aGVsbG8=\",\"offset\":10,\"generation\":3}}}}\n", .{send_id}));
+        }
+    };
+    // The loop sends no resize here: neither pipe has a terminal size.
+    const daemon = try std.Thread.spawn(.{}, Daemon.serve, .{ pair[1], state.next_id });
+    defer daemon.join();
+
+    const outcome = try runTrackedLoop(alloc, &client, &state, in_pipe[0], out_pipe[1], null, false, true);
+    try std.testing.expectEqual(connect_events.RunOutcome.exited, outcome);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_sends.count());
+    var buf: [16]u8 = undefined;
+    const got = try connect_terminal.readStdinChunk(out_pipe[0], &buf);
+    try std.testing.expectEqualStrings("hello", got.bytes);
 }

@@ -122,7 +122,9 @@ pub fn exitCodeOf(status: u32) ?u32 {
 /// child was not killed by a signal. Returns the raw number so unknown signal
 /// values never trip an exhaustive-enum conversion.
 pub fn termSignalOf(status: u32) ?u32 {
-    if (!std.posix.W.IFSIGNALED(status)) return null;
+    // Zig 0.17.1 on Linux classifies 0x0080 as both exited and signaled.
+    // Give normal exits the same precedence as decodedExitStatus.
+    if (std.posix.W.IFEXITED(status) or !std.posix.W.IFSIGNALED(status)) return null;
     const sig = status & 0x7f;
     assert(sig <= 0x7f);
     return sig;
@@ -150,6 +152,32 @@ test {
     _ = @import("native/recording.zig");
     _ = @import("native/wait.zig");
     _ = @import("native/harness.zig");
+}
+
+test "exit status with a core flag and no signal has only an exit code" {
+    for ([_]u32{ 0x80, 0xABCD_0080, 0x1280, 0xFFFF_FF80 }) |status| {
+        const code = (status >> 8) & 0xff;
+        try std.testing.expectEqual(@as(?u32, code), exitCodeOf(status));
+        try std.testing.expectEqual(@as(?u32, null), termSignalOf(status));
+        try std.testing.expectEqual(code, decodedExitStatus(status));
+    }
+    // A real terminating signal is retained with or without the core flag.
+    for ([_]u32{ 9, 0x89 }) |status| {
+        try std.testing.expectEqual(@as(?u32, null), exitCodeOf(status));
+        try std.testing.expectEqual(@as(?u32, 9), termSignalOf(status));
+        try std.testing.expectEqual(@as(u32, 9), decodedExitStatus(status));
+    }
+}
+
+test "wait status decoding yields mutually exclusive outcomes across all low words" {
+    for (0..65536) |word| {
+        const status: u32 = @intCast(word);
+        const code = exitCodeOf(status);
+        const signal = termSignalOf(status);
+        try std.testing.expect(code == null or signal == null);
+        try std.testing.expect(signal == null or signal.? != 0);
+        try std.testing.expectEqual(code orelse signal orelse status, decodedExitStatus(status));
+    }
 }
 
 test "decoded exit status unwraps waitpid status words" {

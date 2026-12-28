@@ -10,7 +10,8 @@ if ! zig build "$target" -Doptimize=ReleaseSafe "--fuzz=$runs" >"$log" 2>&1; the
     cat "$log"
     exit 1
 fi
-if grep -E 'terminated with signal|input saved to|thread [0-9]+ panic:|error: test .*failed' "$log"; then
+if grep -Eq 'terminated with signal|input saved to|thread [0-9]+ panic:|error: test .*failed' "$log"; then
+    cat "$log"
     exit 1
 fi
 if ! grep -Eq 'Runs: [0-9]+ -> [1-9][0-9]*' "$log"; then

@@ -8,6 +8,7 @@ const posix = std.posix;
 const assert = std.debug.assert;
 const log = @import("../log.zig");
 const sys = @import("../sys.zig");
+const host_modes = @import("host_modes.zig");
 const wire = @import("wire.zig");
 
 const outbound_max = wire.outbound_max;
@@ -27,6 +28,14 @@ var g_output_flags: c_int = 0;
 pub var g_winch_flag = std.atomic.Value(bool).init(false);
 /// Set when `restoreTerminal` could not reapply the saved termios.
 var g_restore_failed = std.atomic.Value(bool).init(false);
+/// Modes the pane changed on a terminal stdout. Outlives one attach so that
+/// `zmux ssh` can resume mid-stream after a reconnect.
+var g_host_modes: host_modes.HostModes = .{};
+var g_track_host_modes = false;
+/// Set by `setExitCleanup`. Runs in signal context.
+var g_exit_cleanup = std.atomic.Value(?*const fn () void).init(null);
+/// Signals that end the process through `exitRestoreHandler`.
+const exit_signals = [_]posix.SIG{ .HUP, .PIPE, .QUIT, .INT, .TERM };
 
 /// Install the terminal signal handlers and enter raw mode with those signals
 /// blocked. The caller must `leaveTerminal` even when this fails.
@@ -125,6 +134,19 @@ fn terminalSignalSet() posix.sigset_t {
     return mask;
 }
 
+/// Hold back the signals this module handles until `unblockSignals`.
+pub fn blockSignals() posix.sigset_t {
+    var previous: posix.sigset_t = undefined;
+    const signals = terminalSignalSet();
+    posix.sigprocmask(posix.SIG.BLOCK, &signals, &previous);
+    return previous;
+}
+
+/// Restore the mask returned by `blockSignals`.
+pub fn unblockSignals(previous: posix.sigset_t) void {
+    posix.sigprocmask(posix.SIG.SETMASK, &previous, null);
+}
+
 fn enterTerminal(stdin_fd: posix.fd_t, stdout_fd: posix.fd_t, is_tty: bool) !void {
     assert(stdout_fd >= 0);
     if (is_tty) {
@@ -158,6 +180,7 @@ fn enterTerminal(stdin_fd: posix.fd_t, stdout_fd: posix.fd_t, is_tty: bool) !voi
     }
 
     g_output_fd = stdout_fd;
+    g_track_host_modes = sys.isatty(stdout_fd);
     g_output_flags = c.fcntl(stdout_fd, c.F.GETFL);
     if (g_output_flags < 0) return error.Unexpected;
     try sys.setNonBlocking(stdout_fd);
@@ -166,6 +189,26 @@ fn enterTerminal(stdin_fd: posix.fd_t, stdout_fd: posix.fd_t, is_tty: bool) !voi
 
 /// Mark the terminal inactive and restore it.
 pub fn leaveTerminal() void {
+    restoreHostModes();
+    releaseTerminal();
+}
+
+/// Record bytes that reached the user's terminal, for `restoreHostModes`.
+pub fn noteHostOutput(bytes: []const u8) void {
+    if (g_track_host_modes) g_host_modes.feed(bytes);
+}
+
+/// Undo the modes the pane left set on the user's terminal, such as mouse
+/// reporting, the alternate screen, and a hidden cursor.
+pub fn restoreHostModes() void {
+    var buf: [host_modes.restore_max]u8 = undefined;
+    // Best effort: the terminal may already be gone.
+    writeAllFd(g_output_fd, g_host_modes.takeRestore(&buf)) catch {};
+}
+
+/// Restore line settings and descriptor flags but keep the pane's modes, for a
+/// caller that will attach again.
+pub fn releaseTerminal() void {
     g_terminal_active.store(false, .seq_cst);
     restoreTerminal();
 }
@@ -197,8 +240,27 @@ fn terminalAction(handler: *const fn (posix.SIG) callconv(.c) void) posix.Sigact
     return .{ .handler = .{ .handler = handler }, .mask = terminalSignalSet(), .flags = 0 };
 }
 
+/// Run `cleanup` when a signal ends the process, which skips every `defer`.
+/// It must be async-signal-safe. Also works before the terminal is entered.
+pub fn setExitCleanup(cleanup: ?*const fn () void) void {
+    g_exit_cleanup.store(cleanup, .seq_cst);
+    if (cleanup == null) return;
+    const action = terminalAction(&exitRestoreHandler);
+    for (exit_signals) |sig| {
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &current);
+        // Leave a signal the caller ignores alone, as under `nohup`.
+        if (current.handler.handler != posix.SIG.IGN) posix.sigaction(sig, &action, null);
+    }
+}
+
 fn exitRestoreHandler(sig: posix.SIG) callconv(.c) void {
-    leaveTerminal();
+    // One attempt: a handler must not wait on a stalled terminal.
+    var buf: [host_modes.restore_max]u8 = undefined;
+    const restore = g_host_modes.takeRestore(&buf);
+    if (restore.len != 0) _ = sys.write(g_output_fd, restore) catch 0;
+    releaseTerminal();
+    if (g_exit_cleanup.load(.seq_cst)) |cleanup| cleanup();
     const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(sig, &dfl, null);
     _ = c.raise(sig);
@@ -235,7 +297,7 @@ fn resumeHandler(_: posix.SIG) callconv(.c) void {
 
 fn installTerminalHandlers() void {
     const restore = terminalAction(exitRestoreHandler);
-    for ([_]posix.SIG{ .HUP, .PIPE, .QUIT, .INT, .TERM }) |sig| posix.sigaction(sig, &restore, null);
+    for (exit_signals) |sig| posix.sigaction(sig, &restore, null);
     const suspend_action = terminalAction(suspendHandler);
     posix.sigaction(.TSTP, &suspend_action, null);
     const resume_action = terminalAction(resumeHandler);
@@ -325,6 +387,7 @@ pub fn replayScrollback(allocator: std.mem.Allocator, result: std.json.Value, ou
     const bytes = (try decodeReplay(allocator, result)) orelse return;
     defer allocator.free(bytes);
     try writeAllFd(out_fd, bytes);
+    noteHostOutput(bytes);
 }
 
 test "write queue buffers frames until a flush drains them to the socket" {
@@ -346,4 +409,28 @@ test "write queue buffers frames until a flush drains them to the socket" {
     defer alloc.free(oversized);
     @memset(oversized, 0);
     try std.testing.expectError(error.OutboundQueueFull, queue.append(alloc, oversized));
+}
+
+test "leaving the terminal undoes pane modes once, and a release keeps them for a resume" {
+    const out = try sys.pipe();
+    defer sys.close(out[0]);
+    defer sys.close(out[1]);
+    const saved_fd = g_output_fd;
+    const saved_track = g_track_host_modes;
+    g_output_fd = out[1];
+    g_track_host_modes = true;
+    defer {
+        g_output_fd = saved_fd;
+        g_track_host_modes = saved_track;
+    }
+    noteHostOutput("\x1b[?1049h\x1b[?10");
+    releaseTerminal();
+    noteHostOutput("03h");
+    leaveTerminal();
+    leaveTerminal();
+    var buf: [host_modes.restore_max]u8 = undefined;
+    const got = try readStdinChunk(out[0], &buf);
+    try std.testing.expectEqualStrings("\x1b[?1049l\x1b[?1003l\x1b[0m", got.bytes);
+    try sys.setNonBlocking(out[0]);
+    try std.testing.expect(try readStdinChunk(out[0], &buf) == .again);
 }

@@ -24,7 +24,7 @@ export function main() {
     Console.log(res.exitCode, res.output)
 
     Effect.scoped {
-      const attached = ZmuxClient.attach(pane.paneId, { readOnly: true })
+      const attached = ZmuxClient.attach(pane.paneId, { readOnly: true, bufferEvents: false })
       attached.setReadOnly(false)
       attached.write("echo hello\n")
       const chunks = Stream.runCollect(attached.output.take(1))
@@ -33,6 +33,16 @@ export function main() {
   }
 }
 ```
+
+By default, both `output` and `events` buffer notifications from the start of
+`attach`. Consume both streams for long-running attachments. For output-only
+clients, set `bufferEvents: false` to avoid retaining an unread event backlog.
+In this mode `events` receives only notifications published after subscription.
+
+Attachment metadata describes the initial pane. After `switchClient` returns,
+writes, keys, resizes and output follow the pane in the returned snapshot.
+The built-in transports update the input route on receiving a remote switch,
+even if `output` has yet to consume the switch and its replay.
 
 ## Development
 

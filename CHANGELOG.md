@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+## [0.5.4] - 2026-12-28
+
+- Keep delivering notifications and replies when a synchronous Python listener raises an exception.
+- Reattach to the same screen after a one-column pane that showed a wide character grows, and after the alternate screen changes origin mode.
+- Restore a pending line wrap on reattach and when a program leaves the alternate screen, so the next character lands on the correct row.
+- Return large scrollback cell responses faster by encoding each run of identical cells once.
+- Restore keyboard navigation in the TypeScript SDK's browser demo and keep its replies separate across reconnects.
+
+## [0.5.3] - 2026-12-27
+
+- Keep exit codes and terminating signals mutually exclusive when Linux reports an ambiguous wait status.
+- Preserve Python pane output and recover cleanly after reconnects.
+- Follow pane switches and drain received frames before closing the Effect client.
+- Preserve TypeScript attach and server-sent event output and finish pending waits on disconnect.
+
+## [0.5.2] - 2026-12-26
+
+- Forward termination signals to the native process even when it reports readiness immediately.
+- Keep forwarding signals if the child handles a hangup and continues running.
+- Select the requested CLI version from the caller-provided environment.
+- Skip redundant downloads when the release bundle includes both helper binaries.
+- Preserve diagnostic output when a Zig fuzz worker fails.
+- Pin release tags to the commit used to build the binaries.
+
+## [0.5.1] - 2026-12-25
+
+- Keep SSH and Python attachments from losing output around the first reply or pane exit.
+- Preserve wide terminal cells, replay state and scrollback across resizes.
+- Respect pane wait and execution timeouts in the TypeScript client.
+- Deliver compiled Node entry points, declarations and the WebSocket launcher in the TypeScript archive.
+- Verify the packed SDK in a clean installation before publication.
+
 ## [0.5.0] - 2026-11-27
 
 Terminal intelligence, zero-poll OS event reactor, agent-native JSON-RPC extensions, unified `zmux` CLI with built-in MCP server and SSH attach, canonical OpenRPC 1.3.2 schema, official TypeScript and Python SDKs, WebSocket/SSE web bridge, `libzmux` C99 ABI, and multi-channel packaging. All v0.4.0 D1-D6 wire contracts remain strictly backwards-compatible.

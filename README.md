@@ -273,6 +273,8 @@ Attach to a remote host's `zmuxd` socket with automatic tunnel reconnect and gap
 zmux ssh devbox work
 ```
 
+`zmux ssh` attaches to a `zmuxd` that is already running on the remote host. It never starts one. It forwards to `/tmp/zmux-remote.sock` by default, so start the remote daemon with `zmuxd --socket /tmp/zmux-remote.sock`, or pass `--remote-socket PATH` to use another socket.
+
 ### TypeScript, Python, Web, and C99 SDKs
 
 ```ts
@@ -320,7 +322,7 @@ To connect programmatically without an SDK, speak newline-delimited JSON-RPC 2.0
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"daemon.ping"}' \
   | nc -U "$HOME/.smithers/sessions.sock"
-# {"jsonrpc":"2.0","id":1,"result":{"version":"0.5.0","pid":12345,"socketPath":"/home/user/.smithers/sessions.sock","sessions":0,"panes":0}}
+# {"jsonrpc":"2.0","id":1,"result":{"version":"0.5.4","pid":12345,"socketPath":"/home/user/.smithers/sessions.sock","sessions":0,"panes":0}}
 ```
 
 The socket protocol is one JSON document per physical line terminated by `\n`. Do not split one request across multiple lines. The daemon disconnects clients that do not complete their first frame within 10 seconds of connecting or do not complete a started frame within 30 seconds.
@@ -481,8 +483,8 @@ lake --dir formal build            # Lean 4 formal proofs (0 sorry, 0 custom axi
 
 | Gate | Command | What it checks |
 | --- | --- | --- |
-| Lean | `cd verify/lean && lake build` | Ring and session invariants, CSI recovery, frame length limits, descriptor close and process reaping. |
-| Differential oracle | `python3 verify/oracle/check.py` after the Lean build | Zig and Lean agreed on the start index, retained length and stream offsets across 4,096 deterministic append traces in Cloudflare. |
+| Lean | `cd verify/lean && lake build` | Ring and session invariants, CSI recovery, frame length limits, descriptor close and process reaping. The [ring model](verify/lean/Zmux/RingData.lean) and [span proofs](verify/lean/Zmux/Spans.lean) show that every copied tail byte matches its stream position for any sequence of appends. |
+| Differential oracle | `python3 verify/oracle/check.py` after the Lean build | Compares Zig and Lean on 4,096 deterministic traces, including stream offsets, physical spans and every byte of a bounded tail. |
 | SMT | `python3 verify/smt/run_smt_suite.py --check` | Checks production source pins, satisfiable hypotheses and absence of counterexamples for each arithmetic model. |
 | Resource inventory | `zig build check-memory-audit` | Checks every Zig source digest against the [ownership inventory](MEMORY.md). |
 | Tests and fuzzing | `zig build test`, `zig build fuzz --fuzz=25K`, `zig build fuzz-live --fuzz=200` | Unit and integration suites, allocation failures, concurrent accounting, live PTYs and UNIX sockets. |

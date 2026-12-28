@@ -177,7 +177,9 @@ pub const Server = struct {
     }
 
     /// Remove the socket file if it is still the one this server bound.
-    /// Idempotent and safe from any thread: when it returns, the name is gone.
+    /// Idempotent and safe from any thread. When it returns, this server no longer
+    /// owns the name. A socket another daemon bound there stays, and a failed
+    /// unlink is not retried.
     /// The daemon holds its start lock for its whole lifetime, so a starting
     /// daemon never observes a half-removed socket.
     pub fn unpublish(self: *Server) void {

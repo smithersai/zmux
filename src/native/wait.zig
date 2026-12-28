@@ -266,10 +266,14 @@ pub fn execInPane(
     assert(start_marker.len > 0 and end_prefix.len > 0);
 
     const start_offset = self.scrollbackEndOffset();
+    // `eval` parses the command on its own, so a trailing `&`, a `#` comment, or
+    // a heredoc cannot swallow the end sentinel that follows it on the line.
+    const quoted = try std.mem.replaceOwned(u8, allocator, trimmed, "'", "'\\''");
+    defer allocator.free(quoted);
     const wrapped = try std.fmt.allocPrint(
         allocator,
-        "printf '__ZMUX_%s__\\n' '{s}'; {s}; __zmux_ec=$?; printf '\\n__ZMUX_%s:%d__\\n' '{s}' \"$__zmux_ec\"",
-        .{ s_part, trimmed, e_part },
+        "printf '__ZMUX_%s__\\n' '{s}'; eval '{s}'; __zmux_ec=$?; printf '\\n__ZMUX_%s:%d__\\n' '{s}' \"$__zmux_ec\"",
+        .{ s_part, quoted, e_part },
     );
     defer allocator.free(wrapped);
     try self.send(wrapped, true);
@@ -576,6 +580,33 @@ test "execInPane collects command exit code and stdout without input-echo false 
     try std.testing.expect(!r7.timed_out);
     try std.testing.expectEqual(@as(?i32, 7), r7.exit_code);
     try std.testing.expectEqual(@as(usize, 0), r7.output.len);
+}
+
+test "execInPane completes commands that end in a background job, comment, or heredoc" {
+    const harness = @import("harness.zig");
+    if (!harness.supported_os) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const native = try NativeSession.create(allocator, std.testing.io, .{
+        .id = "exec-wrap-test",
+        .shell = "/bin/sh",
+        .env = &.{ "HOME=/nonexistent", "PS1=$ " },
+    });
+    defer native.destroy();
+    const cases = [_]struct { command: []const u8, output: []const u8, exit_code: i32 = 0 }{
+        .{ .command = "true &", .output = "" },
+        .{ .command = "printf 'NOTED' # trailing comment", .output = "NOTED" },
+        .{ .command = "printf \"it's %s\" 'quoted'", .output = "it's quoted" },
+        .{ .command = "cat <<EOF\nHEREDOC_BODY\nEOF", .output = "HEREDOC_BODY" },
+        .{ .command = "ZMUX_KEPT=kept; (exit 5) # status", .output = "", .exit_code = 5 },
+        .{ .command = "printf \"$ZMUX_KEPT\"", .output = "kept" },
+    };
+    for (cases) |case| {
+        var res = try native.execInPane(allocator, case.command, 5_000, true, null);
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.timed_out);
+        try std.testing.expectEqual(@as(?i32, case.exit_code), res.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, case.output) != null);
+    }
 }
 
 test "execInPane returns promptly after large output and still reports real timeouts" {

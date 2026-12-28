@@ -22,9 +22,9 @@ export const PACKAGE_VERSION = JSON.parse(
 ).version;
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
-/** Set for a script found on PATH, which may be another copy of this launcher. */
-const LAUNCHER_ACTIVE_ENV = "ZMUX_LAUNCHER_ACTIVE";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+// Internal: tells a relaunched launcher which PATH entries were already tried.
+const LAUNCHER_ENV = "ZMUX_CLI_LAUNCHER";
 
 /**
  * Resolve Node `process.platform` + `process.arch` to a zmux release target.
@@ -134,30 +134,15 @@ function safeRealpath(filePath) {
   }
 }
 
-/** True for a `#!` script, which may be an npm, pnpm, or npx launcher shim. */
-function isScript(filePath) {
-  let fd;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const magic = Buffer.alloc(2);
-    return fs.readSync(fd, magic, 0, 2, 0) === 2 && magic.toString() === "#!";
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
 /**
- * Search PATH for an executable binary while skipping any paths in
- * `selfRealPaths` and, with `nativeOnly`, every script.
+ * Search PATH for an executable binary while skipping any paths in `selfRealPaths`.
  * @param {string} [binaryName]
- * @param {{ env?: NodeJS.ProcessEnv, selfRealPaths?: string[], nativeOnly?: boolean }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, selfRealPaths?: string[] }} [options]
  * @returns {string | null}
  */
 export function findOnPath(
   binaryName = "zmux",
-  { env = process.env, selfRealPaths = [], nativeOnly = false } = {},
+  { env = process.env, selfRealPaths = [] } = {},
 ) {
   const rawPath = env?.PATH ?? "";
   if (!rawPath) return null;
@@ -169,8 +154,7 @@ export function findOnPath(
     if (!isExecutableFile(candidate)) continue;
     const real = safeRealpath(candidate);
     if (excluded.has(real)) continue;
-    if (nativeOnly && isScript(real)) continue;
-    return candidate;
+    return path.resolve(candidate);
   }
   return null;
 }
@@ -224,12 +208,12 @@ async function fetchBuffer(url, fetchImpl) {
  * @returns {Promise<{ binaryPath: string, source: "env" | "path" | "cache" | "download", target?: string, cacheDir?: string }>}
  */
 export async function ensureBinary({
-  version = process.env.ZMUX_VERSION || PACKAGE_VERSION,
   binaryName = "zmux",
   repo = DEFAULT_REPO,
   baseUrl,
   cacheDir,
   env = process.env,
+  version = env?.ZMUX_VERSION || PACKAGE_VERSION,
   homeDir,
   platform = process.platform,
   arch = process.arch,
@@ -242,15 +226,11 @@ export async function ensureBinary({
     if (!isExecutableFile(override)) {
       throw new Error(`ZMUX_BIN is not an executable file: ${override}`);
     }
-    return { binaryPath: override, source: "env" };
+    return { binaryPath: path.resolve(override), source: "env" };
   }
 
   if (!skipPathLookup) {
-    const onPath = findOnPath(binaryName, {
-      env,
-      selfRealPaths,
-      nativeOnly: Boolean(env?.[LAUNCHER_ACTIVE_ENV]),
-    });
+    const onPath = findOnPath(binaryName, { env, selfRealPaths });
     if (onPath) {
       return { binaryPath: onPath, source: "path" };
     }
@@ -275,8 +255,8 @@ export async function ensureBinary({
 
   const resolvedBaseUrl = (
     baseUrl ??
-    env?.ZMUX_RELEASE_BASE_URL ??
-    `https://github.com/${repo}/releases/download/v${cleanVersion}`
+    (env?.ZMUX_RELEASE_BASE_URL?.trim() ||
+      `https://github.com/${repo}/releases/download/v${cleanVersion}`)
   ).replace(/\/+$/, "");
 
   const sumsBuf = await fetchBuffer(`${resolvedBaseUrl}/SHA256SUMS`, fetchImpl);
@@ -307,6 +287,7 @@ export async function ensureBinary({
   fs.mkdirSync(extractDir, { recursive: true });
 
   try {
+    const binaries = ["zmux", "zmuxd", "zmux-connect"];
     for (const asset of candidateArchives) {
       const expected = sums.get(asset);
       const tarballBuf = await fetchBuffer(`${resolvedBaseUrl}/${asset}`, fetchImpl);
@@ -323,9 +304,13 @@ export async function ensureBinary({
       execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
         stdio: "pipe",
       });
+      // Current bundles contain all three executables. Older releases need the split archives.
+      if (asset === unifiedAsset && binaries.every((name) => isExecutableFile(path.join(extractDir, name)))) {
+        break;
+      }
     }
 
-    const extractedBins = ["zmux", "zmuxd", "zmux-connect"].filter((name) =>
+    const extractedBins = binaries.filter((name) =>
       fs.existsSync(path.join(extractDir, name)),
     );
 
@@ -335,10 +320,9 @@ export async function ensureBinary({
       );
     }
 
-    // A cache hit checks only `binaryName`, so it goes in last: an
-    // interrupted install is then downloaded again, not reused.
-    const siblings = extractedBins.filter((name) => name !== binaryName);
-    for (const name of [...siblings, binaryName]) {
+    // The cache check looks only for binaryName, so install it last.
+    const installOrder = [...extractedBins.filter((name) => name !== binaryName), binaryName];
+    for (const name of installOrder) {
       installFileAtomic(path.join(extractDir, name), resolvedCacheDir, name);
     }
 
@@ -366,15 +350,14 @@ export function spawnBinary(
   { env = process.env, stdio = "inherit" } = {},
 ) {
   return new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, argv, {
-      stdio,
-      env,
-    });
-
+    // The child can announce readiness before spawn returns. Install the
+    // listeners first so Node queues signals until JS regains control.
+    let child;
     const signalHandlers = new Map();
     for (const sig of FORWARDED_SIGNALS) {
       const handler = () => {
-        if (!child.killed) {
+        // A handled signal sets child.killed even when the child keeps running.
+        if (child && child.exitCode === null && child.signalCode === null) {
           try {
             child.kill(sig);
           } catch {
@@ -392,6 +375,14 @@ export function spawnBinary(
       }
       signalHandlers.clear();
     };
+
+    try {
+      child = spawn(binaryPath, argv, { stdio, env });
+    } catch (err) {
+      cleanupListeners();
+      reject(err);
+      return;
+    }
 
     child.on("error", (err) => {
       cleanupListeners();
@@ -412,6 +403,20 @@ export function spawnBinary(
   });
 }
 
+function inheritedLauncherPaths(marker) {
+  if (!marker) return [];
+  try {
+    const { parent, paths } = JSON.parse(marker);
+    // Shims exec Node, so a relaunch is a direct child. Commands run later inside
+    // a zmux session also inherit the marker, but have a different parent.
+    return parent === process.ppid && Array.isArray(paths)
+      ? paths.filter((entry) => typeof entry === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Resolve/download `zmux` and execute it with `argv`.
  * @param {string[]} [argv]
@@ -420,15 +425,18 @@ export function spawnBinary(
  */
 export async function runCli(argv = process.argv.slice(2), options = {}) {
   const { stdio = "inherit", ...ensureOpts } = options;
-  const resolved = await ensureBinary(ensureOpts);
-  const env = { ...(ensureOpts.env ?? process.env) };
-  delete env[LAUNCHER_ACTIVE_ENV];
-  if (resolved.source === "path" && isScript(resolved.binaryPath)) {
-    env[LAUNCHER_ACTIVE_ENV] = "1";
+  const { [LAUNCHER_ENV]: marker, ...env } = ensureOpts.env ?? process.env;
+  const selfRealPaths = [
+    ...(ensureOpts.selfRealPaths ?? []),
+    ...inheritedLauncherPaths(marker),
+  ];
+  const resolved = await ensureBinary({ ...ensureOpts, env, selfRealPaths });
+  if (resolved.source === "path") {
+    env[LAUNCHER_ENV] = JSON.stringify({
+      parent: process.pid,
+      paths: [...selfRealPaths, resolved.binaryPath],
+    });
   }
-  const result = await spawnBinary(resolved.binaryPath, argv, {
-    env,
-    stdio,
-  });
+  const result = await spawnBinary(resolved.binaryPath, argv, { env, stdio });
   return result.exitCode;
 }

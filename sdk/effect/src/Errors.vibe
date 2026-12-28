@@ -90,6 +90,17 @@ export function mapRpcError(input: {
   const kind = extractErrorKind(input.data)
   const lower = input.message.toLowerCase()
 
+  // An unsupported method is a version mismatch, not a missing pane or session.
+  if (input.code === -32601 || kind === "method_not_found") {
+    return new ZmuxRpcError({
+      code: input.code,
+      message: input.message,
+      ...(input.method !== undefined ? { method: input.method } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(input.data !== undefined ? { data: input.data } : {})
+    })
+  }
+
   if (
     kind === "not_found" ||
     lower.includes("not found") ||

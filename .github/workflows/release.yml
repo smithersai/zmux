@@ -220,9 +220,26 @@ jobs:
           awk -v v="## [$VERSION]" 'index($0, v) == 1 { found=1; next } /^## \[/ && found { exit } found { print }' \
             CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
 
+      - name: Check release tag target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The API ignores target_commitish when the tag already exists.
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq '.sha')
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::$TAG points to $commit, expected $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+
       - name: Publish release assets
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ needs.plan.outputs.tag }}
           name: ${{ needs.plan.outputs.tag }}
           body_path: ${{ runner.temp }}/release-notes.md
