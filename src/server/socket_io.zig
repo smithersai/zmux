@@ -149,5 +149,8 @@ test "a write to a peer that never reads fails at the overall deadline" {
     try sys.setNonBlocking(fresh[0]);
     const drain = try std.Thread.spawn(.{}, Drain.run, .{ fresh[1], payload.len });
     defer drain.join();
+    // On a short write the drain still expects the full payload. Signal EOF
+    // before joining so cleanup can return the original write error.
+    errdefer _ = std.c.shutdown(fresh[0], @intCast(posix.SHUT.WR));
     try writeAllDeadline(fresh[0], payload, 5000);
 }
