@@ -42,22 +42,44 @@ pub const RespawnGate = struct {
 pub fn respawnPane(self: *Manager, pane_id: []const u8, opts: RespawnOptions) !*NativeSession {
     var old_native: *NativeSession = undefined;
     var new_native: *NativeSession = undefined;
-    var gated = false;
-    {
+    var waiting_for: ?[]u8 = null;
+    defer if (waiting_for) |id| self.allocator.free(id);
+    while (true) {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         // Like every pane target: a pane id, or a session id or name
         // standing for that session's active pane.
-        const pane = (lookup.resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound).pane;
+        const pane = if (waiting_for) |id|
+            lookup.findPaneLocked(self, id) orelse return error.PaneNotFound
+        else
+            (lookup.resolveTargetPaneLocked(self, pane_id) orelse return error.PaneNotFound).pane;
         if (!opts.kill and pane.native.finalizedExitInfo() == null) return error.PaneRunning;
         const generation = pane.native.generation() + 1;
         const sink = events.nativeSinkLocked(self);
-        if (sink != null) {
-            // Before the spawn: the new reader may emit at once.
-            try addRespawnGate(self, pane.id, generation);
-            gated = true;
+        // A published replacement stays gated through its announcement,
+        // even when there is only a listener. Wait without the layout lock.
+        self.sink_mutex.lockUncancelable(self.io);
+        if (isGatedLocked(self, pane.id, generation - 1)) {
+            if (events.inCallback(self)) {
+                self.sink_mutex.unlock(self.io);
+                return error.PaneRunning;
+            }
+            // Do not re-resolve a session alias after a concurrent selection.
+            if (waiting_for == null) {
+                waiting_for = self.allocator.dupe(u8, pane.id) catch |err| {
+                    self.sink_mutex.unlock(self.io);
+                    return err;
+                };
+            }
+            self.mutex.unlock(self.io);
+            self.gate_changed.waitUncancelable(self.io, &self.sink_mutex);
+            self.sink_mutex.unlock(self.io);
+            self.mutex.lockUncancelable(self.io);
+            continue;
         }
-        errdefer if (gated) liftRespawnGate(self, pane.id, generation);
+        self.sink_mutex.unlock(self.io);
+        try addRespawnGate(self, pane.id, generation);
+        errdefer liftRespawnGate(self, pane.id, generation);
         var native_opts = pane.spawn.nativeOptions(pane.id, sink);
         native_opts.title = pane.title;
         native_opts.generation = generation;
@@ -73,6 +95,7 @@ pub fn respawnPane(self: *Manager, pane_id: []const u8, opts: RespawnOptions) !*
         // generation must survive the old native's teardown below.
         pane.alerts.exited = false;
         new_native.retain();
+        break;
     }
 
     // Outside the mutex: clearEventSink waits for an in-flight emit, and
@@ -81,7 +104,7 @@ pub fn respawnPane(self: *Manager, pane_id: []const u8, opts: RespawnOptions) !*
     // old event follows the announcement.
     old_native.clearEventSink();
     events.announceRespawn(self, new_native);
-    if (gated) liftRespawnGate(self, new_native.id, new_native.generation());
+    liftRespawnGate(self, new_native.id, new_native.generation());
     old_native.stopForOwnerRelease();
     old_native.destroy();
     return new_native;

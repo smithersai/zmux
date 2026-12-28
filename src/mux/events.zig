@@ -32,6 +32,11 @@ pub const RespawnListener = struct {
 /// inside a callback does not wait for itself.
 threadlocal var sink_callback_manager: ?*const Manager = null;
 
+/// Reentrant callbacks cannot wait for their own respawn announcement.
+pub fn inCallback(self: *Manager) bool {
+    return sink_callback_manager == self;
+}
+
 /// Pane id and generation of an event, for respawn gating. Null for events
 /// that carry no generation.
 pub fn eventGateKey(event: native_mod.Event) ?struct { pane_id: []const u8, generation: u64 } {
@@ -89,6 +94,8 @@ pub fn clearEventSinks(self: *Manager) void {
             defer self.sink_mutex.unlock(self.io);
             self.event_sink = null;
             self.respawn_listener = null;
+            self.sink_epoch +%= 1;
+            self.gate_changed.broadcast(self.io);
         }
         // dropEventSink does not wait, so it is safe under the mutex.
         for (self.sessions.items) |session| {
@@ -143,10 +150,13 @@ fn emitOscThroughManager(context: *anyopaque, event: native_mod.OscEvent) void {
     const key = oscEventGateKey(event);
     self.sink_mutex.lockUncancelable(self.io);
     self.sink_in_flight += 1;
-    while (respawn.isGatedLocked(self, key.pane_id, key.generation)) {
+    const epoch = self.sink_epoch;
+    while (epoch == self.sink_epoch and self.event_sink != null and
+        respawn.isGatedLocked(self, key.pane_id, key.generation))
+    {
         self.gate_changed.waitUncancelable(self.io, &self.sink_mutex);
     }
-    const sink = self.event_sink;
+    const sink = if (epoch == self.sink_epoch) self.event_sink else null;
     self.sink_mutex.unlock(self.io);
 
     if (sink) |active| {
@@ -169,12 +179,15 @@ fn emitThroughManager(context: *anyopaque, event: native_mod.Event) void {
     // Counted before waiting on a gate: a clear must also wait for a
     // callback that is parked here.
     self.sink_in_flight += 1;
+    const epoch = self.sink_epoch;
     if (key) |k| {
-        while (respawn.isGatedLocked(self, k.pane_id, k.generation)) {
+        while (epoch == self.sink_epoch and self.event_sink != null and
+            respawn.isGatedLocked(self, k.pane_id, k.generation))
+        {
             self.gate_changed.waitUncancelable(self.io, &self.sink_mutex);
         }
     }
-    const sink = self.event_sink;
+    const sink = if (epoch == self.sink_epoch) self.event_sink else null;
     self.sink_mutex.unlock(self.io);
 
     if (sink) |active| {
@@ -399,4 +412,105 @@ test "C01: clearEventSinks waits for a held callback under OOM, and a removed pa
     try kept.native.send("more", true);
     io.sleep(.fromMilliseconds(100), .awake) catch {};
     try std.testing.expectEqual(@as(usize, 0), held.late_calls.load(.seq_cst));
+}
+
+test "respawn listener clearing sinks cancels a parked reader without touching the cleared context" {
+    const sys = @import("../sys.zig");
+    const Probe = struct {
+        manager: *Manager,
+        parked: bool = false,
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn emit(ctx: *anyopaque, event: native_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (eventGateKey(event)) |key| {
+                if (key.generation != 0) _ = self.calls.fetchAdd(1, .seq_cst);
+            }
+        }
+
+        fn notify(ctx: *anyopaque, _: *NativeSession) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const m = self.manager;
+            const limit = sys.monotonicMs() + 3000;
+            while (sys.monotonicMs() < limit) {
+                m.sink_mutex.lockUncancelable(m.io);
+                self.parked = m.sink_in_flight >= 2;
+                m.sink_mutex.unlock(m.io);
+                if (self.parked) break;
+                sys.sleepMs(2);
+            }
+            m.clearEventSinks();
+        }
+    };
+    var manager = Manager.init(std.testing.allocator, std.testing.io, null);
+    defer manager.deinit();
+    var probe: Probe = .{ .manager = &manager };
+    manager.setEventSink(.{ .context = &probe, .emit = Probe.emit });
+    manager.setRespawnListener(.{ .context = &probe, .notify = Probe.notify });
+    var first = try manager.createSessionPane(.{ .shell = "/bin/sh", .command = "echo ready; exec cat" });
+    defer first.deinit();
+    const fresh = try manager.respawnPane(first.pane_id, .{ .kill = true });
+    defer fresh.release();
+    try std.testing.expect(probe.parked);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls.load(.seq_cst));
+    try std.testing.expect(manager.event_sink == null);
+}
+
+test "a second forced respawn waits while generation zero is draining" {
+    const sys = @import("../sys.zig");
+    const Race = struct {
+        manager: *Manager,
+        id: []const u8,
+        entered: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(u64) = .init(0),
+
+        fn replace(self: *@This()) void {
+            _ = self.entered.fetchAdd(1, .seq_cst);
+            const next = self.manager.respawnPane(self.id, .{ .kill = true }) catch {
+                self.failed.store(true, .seq_cst);
+                return;
+            };
+            next.release();
+        }
+
+        fn notify(ctx: *anyopaque, n: *NativeSession) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.count.fetchAdd(1, .seq_cst) + 1 != n.generation()) self.failed.store(true, .seq_cst);
+        }
+    };
+    var held: HeldSink = .{};
+    var manager = Manager.init(std.testing.allocator, std.testing.io, held.sink());
+    defer manager.deinit();
+    var h = try manager.createSessionPane(cat_opts);
+    defer h.deinit();
+    defer held.release.store(true, .seq_cst);
+    var race: Race = .{ .manager = &manager, .id = h.pane_id };
+    manager.setRespawnListener(.{ .context = &race, .notify = Race.notify });
+    try h.native.send("hold", true);
+    const deadline = sys.monotonicMs() + 5000;
+    while (!held.entered.load(.seq_cst)) {
+        try std.testing.expect(sys.monotonicMs() < deadline);
+        sys.sleepMs(2);
+    }
+    {
+        const a = try std.Thread.spawn(.{}, Race.replace, .{&race});
+        defer a.join();
+        defer held.release.store(true, .seq_cst);
+        while ((try mux.test_support.paneState(&manager, h.pane_id)).generation == 0) {
+            try std.testing.expect(sys.monotonicMs() < deadline);
+            sys.sleepMs(2);
+        }
+        const b = try std.Thread.spawn(.{}, Race.replace, .{&race});
+        defer b.join();
+        defer held.release.store(true, .seq_cst);
+        while (race.entered.load(.seq_cst) != 2) {
+            try std.testing.expect(sys.monotonicMs() < deadline);
+            sys.sleepMs(2);
+        }
+        sys.sleepMs(30);
+        try std.testing.expectEqual(@as(u64, 0), race.count.load(.seq_cst));
+    }
+    try std.testing.expect(!race.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 2), race.count.load(.seq_cst));
 }
