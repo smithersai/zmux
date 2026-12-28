@@ -86,13 +86,17 @@ Both [`SKILL.md`](../SKILL.md) at the repository root and [`skills/zmux/SKILL.md
 # One-line SHA-256 verified POSIX installer (~/.local/bin/zmux, zmuxd, zmux-connect)
 curl -fsSL https://raw.githubusercontent.com/smithersai/zmux/main/scripts/install.sh | sh
 
-# Or run zero-install via Bun / Node (downloads and SHA-256 verifies native binaries on first run)
+# Or run the launcher via Bun or Node
 bunx @smithers/zmux-cli doctor --json
 ```
 
+The launcher uses `ZMUX_BIN` first. If that path is missing or not executable, it exits with status 1.
+Without an override, it looks for a native `zmux` on `PATH`, then in the versioned cache.
+Only a download triggers SHA-256 verification.
+
 ### Pure Skill agent workflow (CLI cookbook)
 
-Every `zmux` verb auto-spawns `zmuxd` on demand (pass `--no-spawn` to disable) and supports `--json` for structured machine output:
+Session commands can start `zmuxd` on demand. Pass `--no-spawn` to disable this. The `doctor` and `shutdown` commands never start a daemon.
 
 ```sh
 # 1. Verify environment and daemon health (never auto-spawns)
@@ -133,7 +137,7 @@ zmux kill repl
 - **Protocol versions:** `2024-11-05` (default) and `2025-03-26`.
 - **Flags:** `zmux mcp [--socket PATH] [--no-spawn]`.
 - **Auto-spawn:** automatically starts `zmuxd` on the first `tools/call` unless `--no-spawn` is set.
-- **Zero-install support:** `@smithers/zmux-cli` forwards `mcp` and stdio directly to the SHA-256 verified native `zmux` binary, so `bunx @smithers/zmux-cli mcp` and `npx -y @smithers/zmux-cli mcp` work without a prior binary install.
+- **Zero-install support:** `@smithers/zmux-cli` forwards `mcp` and stdio directly to the selected native `zmux` binary, so `bunx @smithers/zmux-cli mcp` and `npx -y @smithers/zmux-cli mcp` work without a prior binary install.
 
 ### Client configurations
 

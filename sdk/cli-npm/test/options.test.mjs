@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -145,4 +145,23 @@ test("runCli passes arguments and env unchanged and signal exits map to 128+n", 
   assert.ok(calls[0].envPairs.includes("MARKER=a=b"));
   const result = await spawnBinary(native, [], { stdio: "ignore" });
   assert.deepEqual(result, { code: null, signal: "SIGTERM", exitCode: 143 });
+});
+
+test("launcher forwards --version to ZMUX_BIN and stops on a broken override", (t) => {
+  const root = tempDir(t);
+  const cli = path.resolve(path.dirname(PACKAGE_JSON_PATH), "bin/zmux.mjs");
+  const binary = addFile(path.join(root, "native build", "zmux"));
+  fs.writeFileSync(binary, '#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = --version ] || exit 2\necho native-version\n');
+  const run = (ZMUX_BIN) => spawnSync(process.execPath, [cli, "--version"], {
+    env: { PATH: path.dirname(binary), ZMUX_BIN, HOME: root },
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  const ok = run(binary);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.trim(), "native-version");
+  const missing = run(path.join(root, "missing"));
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.match(missing.stderr, /ZMUX_BIN is not an executable file/);
 });
