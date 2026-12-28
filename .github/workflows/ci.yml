@@ -8,8 +8,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
+# release.yml and publish.yml call this workflow. The caller's name keeps their
+# runs out of the group of the CI run for the same push.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

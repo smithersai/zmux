@@ -144,3 +144,26 @@ test("release tags use the qualified commit and reject a different tag target", 
     assert.equal(result.status === 0, ok, JSON.stringify({ refs, target }))
   }
 })
+
+test("a release never shares a concurrency group with the CI run of the same push", () => {
+  const read = (file) => readFileSync(join(root, ".github/workflows", file), "utf8")
+  const nameOf = (yaml) => yaml.match(/^name: (.+)$/m)[1]
+  const groupOf = (yaml, github) =>
+    yaml.match(/^concurrency:\n  group: (.+)$/m)[1].replace(/\$\{\{(.+?)\}\}/g, (_, expression) =>
+      new Function("github", "format", `return ${expression}`)(github, (text, value) => text.replace("{0}", value)))
+  const ci = read("ci.yml")
+  const release = read("release.yml")
+  assert.match(release, /^    uses: \.\/\.github\/workflows\/ci\.yml$/m)
+
+  // A called workflow sees the github context of its caller.
+  const push = { event_name: "push", ref: "refs/heads/main", event: {} }
+  const caller = { ...push, workflow: nameOf(release) }
+  const called = groupOf(ci, caller)
+  assert.notEqual(called, groupOf(ci, { ...push, workflow: nameOf(ci) }), "qualify would wait for CI")
+  assert.notEqual(called, groupOf(release, caller), "qualify would wait for its own release")
+
+  // Pull requests still replace their own older run and nobody else's.
+  const pull = (number, ref) => groupOf(ci, { workflow: nameOf(ci), event_name: "pull_request", ref, event: { pull_request: { number } } })
+  assert.equal(pull(7, "refs/pull/7/merge"), pull(7, "refs/pull/7/head"))
+  assert.notEqual(pull(7, "refs/pull/7/merge"), pull(8, "refs/pull/8/merge"))
+})
