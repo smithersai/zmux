@@ -43,6 +43,11 @@ Start the local authenticated bridge with the demo UI enabled:
 zmux-ws --spawn-daemon --demo
 ```
 
+In the demo, Tab and Shift+Tab move between the toolbar, terminal and command
+field. After attaching, choose **Raw input** to send keystrokes, including Tab
+and Shift+Tab, to the pane. Press Esc to leave raw input and return focus to
+the toolbar. Use Shift+Esc to send Escape to the pane.
+
 Attach an `xterm.js` or `ghostty-web` terminal in the browser:
 
 ```ts

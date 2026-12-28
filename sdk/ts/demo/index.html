@@ -110,6 +110,9 @@
         color: #fff;
       }
       button.primary:hover { background: #1d4ed8; }
+      button:disabled { cursor: default; color: var(--muted); }
+      #btn-raw[aria-pressed="true"] { background: #2563eb; color: #fff; }
+      #input-hint { flex-basis: 100%; color: var(--muted); font-size: 12px; }
       button.danger {
         border-color: #7f1d1d;
         color: #fca5a5;
@@ -325,11 +328,13 @@
             <button type="button" id="btn-split-v">Split V</button>
             <button type="button" id="btn-respawn">Respawn</button>
             <button type="button" id="btn-clear">Clear View</button>
+            <button type="button" id="btn-raw" aria-pressed="false" aria-controls="terminal-view" aria-describedby="input-hint" disabled>Raw input</button>
             <span id="pane-meta" class="meta">no pane attached</span>
+            <span id="input-hint">Tab moves focus. Choose Raw input to send keystrokes to the pane.</span>
           </div>
-          <pre id="terminal-view" class="terminal-view" tabindex="0">Connect to a running zmux-ws bridge to attach to a live PTY session.</pre>
+          <pre id="terminal-view" class="terminal-view" tabindex="0" role="region" aria-label="Terminal" aria-describedby="input-hint">Connect to a running zmux-ws bridge to attach to a live PTY session.</pre>
           <form id="cmd-form" class="input-bar">
-            <input id="cmd-input" aria-label="Terminal command" type="text" placeholder="Type a command and press Enter (or click the terminal above for raw keystrokes)" />
+            <input id="cmd-input" aria-label="Terminal command" type="text" placeholder="Type a command and press Enter" />
             <button type="submit" class="primary">Send</button>
           </form>
         </section>
@@ -357,6 +362,9 @@
       const targetInput = document.getElementById("ws-target");
       const sessionListEl = document.getElementById("session-list");
       const termEl = document.getElementById("terminal-view");
+      const rawButton = document.getElementById("btn-raw");
+      const inputHint = document.getElementById("input-hint");
+      const navigationHint = inputHint.textContent;
       const paneMetaEl = document.getElementById("pane-meta");
       const rpcLogEl = document.getElementById("rpc-log");
 
@@ -369,9 +377,9 @@
       if (paramsFromHash.get("token")) tokenInput.value = paramsFromHash.get("token");
       if (paramsFromHash.get("target")) targetInput.value = paramsFromHash.get("target");
 
-      let ws = null;
+      let connection = null;
+      let rawInput = false;
       let nextRpcId = 1;
-      const pending = new Map();
       let attached = { clientId: "", paneId: "", sessionId: "", generation: 0, nextOffset: null };
       const decoder = new TextDecoder("utf-8", { fatal: false });
       const encoder = new TextEncoder();
@@ -427,19 +435,41 @@
       }
 
       function rpc(method, params = {}) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (connection?.socket.readyState !== WebSocket.OPEN) {
           return Promise.reject(new Error("WebSocket is not connected"));
         }
+        const { socket, pending } = connection;
         const id = nextRpcId++;
         const frame = { jsonrpc: "2.0", id, method, params };
         logRpc("tx", `TX #${id} ${method}`, params);
         return new Promise((resolve, reject) => {
           pending.set(id, { method, resolve, reject });
-          ws.send(JSON.stringify(frame));
+          socket.send(JSON.stringify(frame));
+        });
+      }
+
+      function setRawInput(enabled) {
+        rawInput = enabled;
+        rawButton.setAttribute("aria-pressed", String(enabled));
+        inputHint.textContent = enabled
+          ? "Tab goes to the pane. Press Esc to return to the toolbar or Shift+Esc to send Escape."
+          : navigationHint;
+      }
+
+      // A reconnect can cancel any in-flight toolbar or keyboard request.
+      function onAction(element, type, action) {
+        element.addEventListener(type, async (event) => {
+          const owner = connection;
+          try {
+            await action(event, owner);
+          } catch (err) {
+            if (connection === owner) logRpc("err", "request failed", err.message);
+          }
         });
       }
 
       function updatePaneMeta() {
+        rawButton.disabled = !attached.paneId;
         if (!attached.paneId) {
           paneMetaEl.textContent = "no pane attached";
           return;
@@ -449,11 +479,12 @@
       }
 
       async function refreshSnapshot() {
+        const owner = connection;
         try {
           const snap = await rpc("mux.snapshot", {});
-          renderSessions(snap);
+          if (connection === owner) renderSessions(snap);
         } catch (err) {
-          logRpc("err", "snapshot error", err.message);
+          if (connection === owner) logRpc("err", "snapshot error", err.message);
         }
       }
 
@@ -477,7 +508,7 @@
               meta.className = "session-meta";
               meta.textContent = `${pane.id} · ${pane.state} · ${pane.cols}x${pane.rows}`;
               card.append(title, meta);
-              card.addEventListener("click", () => attachTarget(pane.id, false));
+              onAction(card, "click", () => attachTarget(pane.id, false));
               sessionListEl.appendChild(card);
             }
           }
@@ -485,15 +516,20 @@
       }
 
       async function attachTarget(target, createIfMissing) {
+        const owner = connection;
+        setRawInput(false);
         if (attached.clientId) {
           await rpc("client.detach", { clientId: attached.clientId }).catch(() => {});
+          if (connection !== owner) return;
           attached = { clientId: "", paneId: "", sessionId: "", generation: 0, nextOffset: null };
+          updatePaneMeta();
         }
         const params = { paneId: target, rows: 32, cols: 100 };
         if (createIfMissing) {
           params.createIfMissing = { id: target, rows: 32, cols: 100 };
         }
         const res = await rpc("client.attach", params);
+        if (connection !== owner) return;
         attached = {
           clientId: res.clientId,
           paneId: res.paneId,
@@ -508,10 +544,14 @@
       }
 
       function disconnect() {
-        if (ws) {
-          ws.close(1000, "user disconnect");
-          ws = null;
+        const previous = connection;
+        connection = null;
+        if (previous) {
+          for (const entry of previous.pending.values()) entry.reject(new Error("WebSocket closed"));
+          previous.pending.clear();
+          if (previous.socket.readyState !== WebSocket.CLOSED) previous.socket.close(1000, "user disconnect");
         }
+        setRawInput(false);
         attached = { clientId: "", paneId: "", sessionId: "", generation: 0, nextOffset: null };
         updatePaneMeta();
         setStatus("", "disconnected");
@@ -527,20 +567,27 @@
           return;
         }
         setStatus("reconnecting", "connecting");
-        ws = new WebSocket(url, ["zmux-v1", `zmux-token.${token}`]);
+        const socket = new WebSocket(url, ["zmux-v1", `zmux-token.${token}`]);
+        const pending = new Map();
+        const owner = { socket, pending };
+        connection = owner;
 
-        ws.onopen = async () => {
+        socket.onopen = async () => {
+          if (connection !== owner) return;
           setStatus("connected", "connected");
           try {
             await rpc("daemon.ping", {});
+            if (connection !== owner) return;
             await attachTarget(target, true);
           } catch (err) {
+            if (connection !== owner) return;
             logRpc("err", "attach failed", err.message);
             setStatus("error", err.message);
           }
         };
 
-        ws.onmessage = (ev) => {
+        socket.onmessage = (ev) => {
+          if (connection !== owner) return;
           let msg;
           try {
             msg = JSON.parse(ev.data);
@@ -583,13 +630,13 @@
           }
         };
 
-        ws.onerror = () => setStatus("error", "transport error");
-        ws.onclose = (ev) => {
-          for (const [, entry] of pending) entry.reject(new Error("WebSocket closed"));
-          pending.clear();
-          if (statusText.textContent !== "disconnected") {
-            setStatus("error", `closed (${ev.code})`);
-          }
+        socket.onerror = () => {
+          if (connection === owner) setStatus("error", "transport error");
+        };
+        socket.onclose = (ev) => {
+          if (connection !== owner) return;
+          disconnect();
+          setStatus("error", `closed (${ev.code})`);
         };
       }
 
@@ -605,47 +652,59 @@
       document.getElementById("btn-clear-log").addEventListener("click", () => {
         rpcLogEl.innerHTML = "";
       });
-      document.getElementById("btn-new-session").addEventListener("click", async () => {
+      onAction(document.getElementById("btn-new-session"), "click", () => {
         const name = `web-${Date.now().toString(36).slice(-4)}`;
-        await attachTarget(name, true).catch((err) => logRpc("err", "new session", err.message));
+        return attachTarget(name, true);
       });
-      document.getElementById("btn-split-h").addEventListener("click", async () => {
+      for (const axis of ["horizontal", "vertical"]) {
+        const button = document.getElementById(`btn-split-${axis[0]}`);
+        onAction(button, "click", async (_, owner) => {
+          if (!attached.paneId) return;
+          const split = await rpc("pane.split", { paneId: attached.paneId, axis });
+          if (connection === owner) await attachTarget(split.paneId, false);
+        });
+      }
+      onAction(document.getElementById("btn-respawn"), "click", () => {
         if (!attached.paneId) return;
-        const h = await rpc("pane.split", { paneId: attached.paneId, axis: "horizontal" });
-        await attachTarget(h.paneId, false);
-      });
-      document.getElementById("btn-split-v").addEventListener("click", async () => {
-        if (!attached.paneId) return;
-        const h = await rpc("pane.split", { paneId: attached.paneId, axis: "vertical" });
-        await attachTarget(h.paneId, false);
-      });
-      document.getElementById("btn-respawn").addEventListener("click", async () => {
-        if (!attached.paneId) return;
-        await rpc("pane.respawn", { paneId: attached.paneId, kill: true });
+        return rpc("pane.respawn", { paneId: attached.paneId, kill: true });
       });
 
       for (const btn of document.querySelectorAll("[data-key]")) {
-        btn.addEventListener("click", () => {
+        onAction(btn, "click", () => {
           if (!attached.paneId) return;
-          void rpc("session.sendKey", { sessionId: attached.paneId, key: btn.dataset.key });
+          return rpc("session.sendKey", { sessionId: attached.paneId, key: btn.dataset.key });
         });
       }
 
-      document.getElementById("cmd-form").addEventListener("submit", async (e) => {
+      onAction(document.getElementById("cmd-form"), "submit", (e) => {
         e.preventDefault();
         const input = document.getElementById("cmd-input");
         if (!attached.paneId) return;
         const text = input.value;
         input.value = "";
-        await rpc("session.send", { sessionId: attached.paneId, text, enter: true });
+        return rpc("session.send", { sessionId: attached.paneId, text, enter: true });
       });
 
-      termEl.addEventListener("keydown", (e) => {
-        if (!attached.paneId || e.metaKey) return;
+      rawButton.addEventListener("click", () => {
+        setRawInput(!rawInput);
+        if (rawInput) termEl.focus();
+      });
+
+      onAction(termEl, "keydown", (e) => {
+        if (!rawInput || !attached.paneId || e.metaKey) return;
+        if (e.key === "Escape" && !e.shiftKey) {
+          e.preventDefault();
+          setRawInput(false);
+          rawButton.focus();
+          return;
+        }
+        if (e.key === "Tab" && e.shiftKey) {
+          e.preventDefault();
+          return rpc("session.send", { sessionId: attached.paneId, dataBase64: btoa("\x1b[Z") });
+        }
         if (e.ctrlKey && e.key.length === 1 && /^[a-z]$/i.test(e.key)) {
           e.preventDefault();
-          void rpc("session.sendKey", { sessionId: attached.paneId, key: `C-${e.key.toLowerCase()}` });
-          return;
+          return rpc("session.sendKey", { sessionId: attached.paneId, key: `C-${e.key.toLowerCase()}` });
         }
         const keyMap = {
           Enter: "Enter",
@@ -659,28 +718,22 @@
         };
         if (keyMap[e.key]) {
           e.preventDefault();
-          void rpc("session.sendKey", { sessionId: attached.paneId, key: keyMap[e.key] });
-          return;
+          return rpc("session.sendKey", { sessionId: attached.paneId, key: keyMap[e.key] });
         }
         if (e.key.length === 1) {
           e.preventDefault();
-          void rpc("session.send", {
+          return rpc("session.send", {
             sessionId: attached.paneId,
             dataBase64: encodeB64(encoder.encode(e.key)),
           });
         }
       });
 
-      document.getElementById("rpc-form").addEventListener("submit", async (e) => {
+      onAction(document.getElementById("rpc-form"), "submit", (e) => {
         e.preventDefault();
         const method = document.getElementById("rpc-method").value.trim();
         const raw = document.getElementById("rpc-params").value.trim() || "{}";
-        try {
-          const parsed = JSON.parse(raw);
-          await rpc(method, parsed);
-        } catch (err) {
-          logRpc("err", "custom rpc", err.message);
-        }
+        return rpc(method, JSON.parse(raw));
       });
     </script>
   </body>
