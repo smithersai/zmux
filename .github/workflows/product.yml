@@ -8,6 +8,10 @@ name: Product policy
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   product:
     uses: smithersai/smithers/.github/workflows/product.yml@b9eca666d7c95b29bcb0854e6cb7d06c8f36624f
