@@ -181,13 +181,57 @@ fn writeOpenRpcCells(
         // only viewport rows are guaranteed to match the current width.
         assert(idx < sb_take or row.len == g.cols);
         try w.writeByte('[');
-        for (row, 0..) |cell, c_idx| {
-            if (c_idx > 0) try w.writeByte(',');
-            try writeOpenRpcCell(cell, w);
-        }
+        try writeOpenRpcRow(row, w);
         try w.writeByte(']');
     }
     try w.writeByte(']');
+}
+
+// Blank space and repeated glyphs dominate large scrollback captures. Format
+// each run once. Keep the copy separate from the growing response buffer.
+fn writeOpenRpcRow(row: []const vt_mod.Cell, w: *std.Io.Writer) !void {
+    var i: usize = 0;
+    while (i < row.len) {
+        if (i != 0) try w.writeByte(',');
+        const cell = row[i];
+        i += 1;
+        if (i == row.len or !cell.eql(row[i])) {
+            try writeOpenRpcCell(cell, w);
+            continue;
+        }
+        var buf: [384]u8 = undefined;
+        var encoded: std.Io.Writer = .fixed(&buf);
+        writeOpenRpcCell(cell, &encoded) catch {
+            // A future schema may outgrow the scratch space.
+            try writeOpenRpcCell(cell, w);
+            continue;
+        };
+        try w.writeAll(encoded.buffered());
+        while (i < row.len and cell.eql(row[i])) : (i += 1) {
+            try w.writeByte(',');
+            try w.writeAll(encoded.buffered());
+        }
+    }
+}
+
+test "cell runs match per-cell JSON across style changes and wide glyphs" {
+    const Cell = vt_mod.Cell;
+    const quoted: Cell = .{ .cp = '"' };
+    const styled: Cell = .{ .cp = '"', .style = .{ .fg = .{ .indexed = 7 }, .attr = .{ .bold = true } } };
+    const wide: Cell = .{ .cp = '界', .width = 2 };
+    const row = [_]Cell{ Cell.blank, Cell.blank, quoted, quoted, styled, styled, quoted, wide, Cell.continuation(.{}), Cell.blank, Cell.blank };
+    for (0..row.len + 1) |len| {
+        var expected_buf: [4096]u8 = undefined;
+        var actual_buf: [4096]u8 = undefined;
+        var expected: std.Io.Writer = .fixed(&expected_buf);
+        var actual: std.Io.Writer = .fixed(&actual_buf);
+        for (row[0..len], 0..) |cell, i| {
+            if (i > 0) try expected.writeByte(',');
+            try writeOpenRpcCell(cell, &expected);
+        }
+        try writeOpenRpcRow(row[0..len], &actual);
+        try std.testing.expectEqualStrings(expected.buffered(), actual.buffered());
+    }
 }
 
 fn writeOpenRpcCell(cell: vt_mod.Cell, w: *std.Io.Writer) !void {
