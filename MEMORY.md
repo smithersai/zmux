@@ -142,7 +142,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/vt/osc.zig` | alloc×1, deinit×3, free×3 | `914f83400f63687b47686eb57a75991e4dbafba85e131f52267fbbd9ed9417ea` |
 | `src/vt/parser.zig` | append×2, deinit×7 | `610ce74055bf274c07dba2211f65a0b715c4e0361022ba15c58a3fdfebd05a9f` |
 | `src/vt/scrollback.zig` | alloc×2, deinit×3, free×3 | `5877bc58dd1c0f841867878c53550b6ce885d13ab3760b8d35dff74065678f62` |
-| `src/vt/snapshot.zig` | append×2, appendSlice×1, deinit×12, free×5, toOwnedSlice×2 | `3c97c12b60e8489d6e3019ed6e43f33de39a8843764fb9d166678285587ab96a` |
+| `src/vt/snapshot.zig` | append×2, appendSlice×1, deinit×14, free×5, toOwnedSlice×2 | `535f3af217ab5da8436ed7a76ec7415baef6d38d22636cafa8998f8db28d4d4b` |
 | `src/vt/style.zig` | none | `806090510eb6421f5d4bb68b45c785c7b4e607cfe74a713ea8297c98206c3e92` |
 | `src/vt/terminal.zig` | alloc×1, deinit×17, free×10, resize×7 | `05e5ab8ef0de8fc18e173931944e22883332f64e7d7f7336e1771403ee66460d` |
 | `src/vt.zig` | deinit×14, free×10 | `8408aaa065df9de2c13f4286465c43d0b0c82c342006b733171b7e5a33b49d1c` |

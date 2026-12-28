@@ -94,7 +94,8 @@ fn writeAnsiRestoreWithScrollback(
         if (saved.autowrap) try w.writeAll("\x1b[?7h");
         const row = @min(saved.row, term.rows() - 1);
         const col = @min(saved.col, term.cols() - 1);
-        try w.print("\x1b[{d};{d}H\x1b[?1049h\x1b[0m\x1b[?7l", .{ row + 1, col + 1 });
+        try writeCursor(w, &term.primary, row, col, row, saved.style, saved.autowrap and saved.pending_wrap);
+        try w.writeAll("\x1b[?1049h\x1b[0m\x1b[?7l");
         cur_style = Style.default;
         try writeGrid(w, &term.alt, 0, &cur_style);
     }
@@ -267,36 +268,62 @@ fn writePostPaintState(term: *const Terminal, w: *std.Io.Writer, cur_style: *Sty
     cur_style.* = cur.style;
 
     try w.writeAll(if (m.autowrap) "\x1b[?7h" else "\x1b[?7l");
-    try w.writeAll(if (m.insert_mode) "\x1b[4h" else "\x1b[4l");
     try w.writeAll(if (m.linefeed_mode) "\x1b[20h" else "\x1b[20l");
-    if (m.origin_mode) {
-        try w.writeAll("\x1b[?6h");
-        const rel_row = if (cur.row >= g.scroll_top) cur.row - g.scroll_top else 0;
-        try w.print("\x1b[{d};{d}H", .{ rel_row + 1, cur.col + 1 });
-    } else {
-        try w.print("\x1b[{d};{d}H", .{ cur.row + 1, cur.col + 1 });
-    }
+    if (m.origin_mode) try w.writeAll("\x1b[?6h");
+    const row = if (m.origin_mode) cur.row -| g.scroll_top else cur.row;
+    try writeCursor(w, g, cur.row, cur.col, row, cur.style, m.autowrap and cur.pending_wrap);
+    try w.writeAll(if (m.insert_mode) "\x1b[4h" else "\x1b[4l");
     const kitty = m.kittyFlags();
     if (kitty != 0) try w.print("\x1b[>{d}u", .{kitty});
     try w.writeAll(if (m.cursor_visible) "\x1b[?25h" else "\x1b[?25l");
 }
 
+/// Cursor positioning clears delayed wrap. Repaint the last glyph with
+/// autowrap enabled, then restore the pen without another cursor movement.
+fn writeCursor(
+    w: *std.Io.Writer,
+    grid: *const Grid,
+    row: u16,
+    col: u16,
+    display_row: u16,
+    pen: Style,
+    pending: bool,
+) !void {
+    assert(row < grid.rows and col < grid.cols);
+    assert(display_row < grid.rows);
+    const repaint = pending and col == grid.cols - 1;
+    const cells = grid.rowSlice(row);
+    const start = if (repaint and col > 0 and cells[col].isContinuation()) col - 1 else col;
+    try w.print("\x1b[{d};{d}H", .{ display_row + 1, start + 1 });
+    if (!repaint) return;
+
+    const cell = cells[start];
+    try writeStyleDelta(w, pen, cell.style);
+    try writeGlyph(w, cell);
+    try writeStyleDelta(w, cell.style, pen);
+}
+
 fn writeStyledRow(w: *std.Io.Writer, row: []const Cell, max_cols: u16, cur_style: *Style) !void {
     const end = trimmedStyledLen(row, max_cols);
-    var utf8_buf: [4]u8 = undefined;
     for (row[0..end]) |cell| {
         if (cell.isContinuation()) continue;
         if (!cur_style.eql(cell.style)) {
             try writeStyleDelta(w, cur_style.*, cell.style);
             cur_style.* = cell.style;
         }
-        const cp: u21 = if (cell.cp == 0) ' ' else cell.cp;
-        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch 0;
-        if (n > 0) {
-            try w.writeAll(utf8_buf[0..n]);
-        } else {
-            try w.writeByte(' ');
-        }
+        try writeGlyph(w, cell);
+    }
+}
+
+fn writeGlyph(w: *std.Io.Writer, cell: Cell) !void {
+    assert(!cell.isContinuation());
+    var utf8_buf: [4]u8 = undefined;
+    const cp: u21 = if (cell.cp == 0) ' ' else cell.cp;
+    const n = std.unicode.utf8Encode(cp, &utf8_buf) catch 0;
+    if (n > 0) {
+        try w.writeAll(utf8_buf[0..n]);
+    } else {
+        try w.writeByte(' ');
     }
 }
 
@@ -587,4 +614,59 @@ test "renderAnsiRestore replaces stale margins and alt screen of a reused client
     try expectSameRestore(&src, &dst);
     dst.feed("\x1b[2;3r");
     try expectSameRestore(&src, &dst);
+}
+
+fn expectWrapRestore(before: []const u8, after: []const u8, cols: u16) !void {
+    var src = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = cols });
+    defer src.deinit();
+    var dst = try Terminal.init(std.testing.allocator, .{ .rows = 3, .cols = cols });
+    defer dst.deinit();
+    src.feed(before);
+    try expectSameRestore(&src, &dst);
+    src.feed(after);
+    dst.feed(after);
+    try std.testing.expectEqual(src.cursor().row, dst.cursor().row);
+    try std.testing.expectEqual(src.cursor().col, dst.cursor().col);
+    try std.testing.expectEqual(src.cursor().pending_wrap, dst.cursor().pending_wrap);
+    for (src.activeGrid().cells, dst.activeGrid().cells) |a, b| try std.testing.expect(a.eql(b));
+}
+
+test "pending wrap survives returning from the alternate screen" {
+    try expectWrapRestore("abcd\x1b[?1049h", "\x1b[?1049lX", 4);
+}
+
+test "pending wrap survives a styled margin with a different cursor style" {
+    try expectWrapRestore("abc\x1b[31md\x1b[34m\x1b[?1049h", "\x1b[?1049lX", 4);
+}
+
+test "pending wrap preserves a wide final character" {
+    try expectWrapRestore("ab界\x1b[?1049h", "\x1b[?1049lX", 4);
+}
+
+test "pending wrap preserves a trimmed final space" {
+    try expectWrapRestore("abc \x1b[?1049h", "\x1b[?1049lX", 4);
+}
+
+test "pending wrap on the primary screen" {
+    try expectWrapRestore("abcd", "X", 4);
+}
+
+test "pending wrap on the active alternate screen" {
+    try expectWrapRestore("abcd\x1b[?1049hwxyz", "X", 4);
+}
+
+test "pending wrap on a one-column screen" {
+    try expectWrapRestore("a", "X", 1);
+}
+
+test "pending wrap uses the cursor relative to the top margin in origin mode" {
+    try expectWrapRestore("\x1b[2;3r\x1b[?6habcd", "X", 4);
+}
+
+test "pending wrap stays clear after explicit cursor positioning" {
+    try expectWrapRestore("abcd\x1b[1;4H\x1b[?1049h", "\x1b[?1049lX", 4);
+}
+
+test "pending wrap stays clear with autowrap disabled" {
+    try expectWrapRestore("\x1b[?7labcd", "X", 4);
 }
