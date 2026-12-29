@@ -17,6 +17,7 @@ comptime {
     _ = @import("native.zig");
     _ = @import("mux.zig");
     _ = @import("server.zig");
+    _ = @import("pane_loss.zig");
     _ = @import("connect.zig");
     _ = @import("daemon_sys.zig");
     _ = @import("socket_path.zig");
