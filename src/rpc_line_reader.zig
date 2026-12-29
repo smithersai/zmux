@@ -423,6 +423,46 @@ test "line reader resynchronizes after an oversized buffered line" {
     try std.testing.expectEqualStrings("ok\n", ok);
 }
 
+test "oversized frame split across fills is discarded through its newline" {
+    const fds = try sys.pipe();
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    var reader: LineReader = .{};
+    defer reader.deinit();
+
+    // Each write is consumed before the next, so the newline always arrives
+    // in a later fill than the overflow.
+    try sys.writeAll(fds[1], "xxxxxxxx");
+    try std.testing.expectError(error.MessageTooLarge, reader.readLineAlloc(std.testing.allocator, fds[0], 4));
+
+    try sys.writeAll(fds[1], "yy\n");
+    _ = try reader.fillOnce(fds[0]);
+    // This newline only ends the discarded frame.
+    try std.testing.expect(!reader.hasBufferedLine());
+
+    try sys.writeAll(fds[1], "ok\n");
+    _ = try reader.fillOnce(fds[0]);
+    try std.testing.expect(reader.hasBufferedLine());
+    const line = (try reader.nextBufferedLineAlloc(std.testing.allocator, 4)).?;
+    defer std.testing.allocator.free(line);
+    try std.testing.expectEqualStrings("ok\n", line);
+}
+
+test "EOF while discarding an oversized frame is a clean end of stream" {
+    const fds = try sys.pipe();
+    defer sys.close(fds[0]);
+    var reader: LineReader = .{};
+    defer reader.deinit();
+    {
+        defer sys.close(fds[1]);
+        try sys.writeAll(fds[1], "xxxxxxxx");
+        try std.testing.expectError(error.MessageTooLarge, reader.readFrameAllocMaybe(std.testing.allocator, fds[0], 4));
+        try sys.writeAll(fds[1], "yy");
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try reader.readFrameAllocMaybe(std.testing.allocator, fds[0], 4));
+    try std.testing.expect(!reader.discarding);
+}
+
 test "max_len of maxInt(usize) does not overflow" {
     const fds = try sys.pipe();
     defer sys.close(fds[0]);

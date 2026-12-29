@@ -258,6 +258,14 @@ test "parseRequest accepts depth max_json_depth and rejects one more" {
     try std.testing.expectError(error.NestingTooDeep, parseRequest(std.testing.allocator, deep_line));
 }
 
+test "parseRequest does not accumulate depth across sibling containers" {
+    const siblings: [max_json_depth + 1][3]u8 = @splat("[],".*);
+    const line = "{\"id\":1,\"method\":\"x\",\"params\":[" ++ @as([]const u8, @ptrCast(&siblings)) ++ "{}]}\n";
+    var req = try parseRequest(std.testing.allocator, line);
+    defer req.deinit();
+    try std.testing.expectEqualStrings("x", req.method);
+}
+
 test "parseRequest ignores brackets inside strings when measuring depth" {
     const brackets: [4 * max_json_depth]u8 = @splat('[');
     const line = "{\"id\":1,\"method\":\"session.send\",\"params\":{\"data\":\"" ++ brackets ++ "\\\"[{\"}}\n";
