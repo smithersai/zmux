@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Include failures to prepare lifecycle broadcasts, pane output and detach notices in the `droppedEvents` counter reported by `daemon.ping` and `zmux doctor`.
+- `zmux doctor` distinguishes connection limits, timeouts, RPC failures and malformed replies from a missing listener. JSON reports add `daemonProbe` and preserve the existing fields.
+
 ## [0.5.4] - 2026-12-28
 
 - Keep delivering notifications and replies when a synchronous Python listener raises an exception.

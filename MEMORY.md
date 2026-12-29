@@ -33,11 +33,11 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/cli/args.zig` | none | `e816ce66ac742ec98d3d644cddf42e007cb929b4dd88935a5174eae42c3722f1` |
 | `src/cli/args_sub.zig` | none | `ae44e8e1aa28b3b644cb0ba5527180de8b63d817bc5f8c2930aefedb78d10838` |
 | `src/cli/attach.zig` | close×10, deinit×19, dupe×1, free×7, join×1, nextBufferedLineAlloc×1, pipe×4, put×1, readLineAlloc×2, socketPair×2, spawn×1 | `2cd755e47f4ec03b3d4b24f7f59ab1372a79476876b074efd6e4e5721c83030d` |
-| `src/cli/doctor.zig` | allocPrint×1, deinit×7, dupe×2, executablePathAlloc×1, free×10, toOwnedSlice×1 | `d6bfbf79142acc0b6593e67480d318ef2f9dd0934b8757d6dda93e19f40960fc` |
+| `src/cli/doctor.zig` | allocPrint×1, close×2, create×1, deinit×10, dupe×2, executablePathAlloc×1, free×14, join×1, socketPair×1, toOwnedSlice×1 | `3d24b2afb149b59d0e16680e64da081e1c81166415693568f343e78daa7eabb4` |
 | `src/cli/help.zig` | none | `308155b321a496c4d244602ef4a93e75058cca668d93fbf2e2844785c9cf1811` |
 | `src/cli/mcp.zig` | allocPrint×2, close×5, deinit×7, free×16, pipe×2, readLineAllocMaybe×1, socketPair×1 | `b3e548ef5e89be752a880e35ad48165c2d62b22b77a478a14774e41acfde3a5b` |
 | `src/cli/mcp_tools.zig` | allocPrint×1, close×2, deinit×11, free×2, initCapacity×2, jsonValueAlloc×1, socketPair×2, toOwnedSlice×2 | `031e0f411d173b8224b869d6e7f2738bdfdfe62214481335792fb7ad27096c73` |
-| `src/cli/rpc.zig` | allocPrint×2, close×15, deinit×7, dup2×4, executablePathAlloc×1, execve×1, fork×2, free×16, join×2, open×1, pipe×1, readLineAlloc×1, readLineAllocTimeout×2, socketPair×2, waitpid×1 | `75e47ed8fbe9e230b1b76271eb51681054b3d3664aaa99ece7e91e00abfb31cf` |
+| `src/cli/rpc.zig` | allocPrint×2, close×15, deinit×7, dup2×4, executablePathAlloc×1, execve×1, fork×2, free×16, join×2, open×1, pipe×1, readLineAlloc×1, readLineAllocTimeout×2, socketPair×2, waitpid×1 | `5f2d6fdee27fd90c03c2c515fe03b250e363c37a805816f5fa58e1f15f57f347` |
 | `src/cli/ssh.zig` | alloc×1, allocPrint×4, allocSentinel×1, append×2, close×10, deinit×6, dup2×2, dupe×5, fork×5, free×16, kill×3, pipe×1, toOwnedSlice×2, unixStreamSocket×1, waitpid×3 | `c8f8753728a6a76d1020c13de00960a15d78c3e42d31d23e2d66e3d12e2ce95f` |
 | `src/cli/stream.zig` | allocPrint×2, appendSlice×2, close×12, deinit×15, dupe×1, free×14, pipe×4, socketPair×4, toOwnedSlice×2 | `3ef74a3ce6568f63e3a56c7dfbb633a0af98df2e11a86ae1a11e51d6be68c67e` |
 | `src/cli/verbs.zig` | allocPrint×3, close×16, deinit×21, free×7, join×1, open×1, pipe×5, socketPair×5 | `e2860fd2a6272db184660a0e2a2694b3d01c1b977e444dddcfdaa2ffa3d50548` |
@@ -112,7 +112,7 @@ The inventory covers every Zig file under `src/`, including embedded tests. Hash
 | `src/server/conn_writer.zig` | alloc×1, appendSlice×1, close×4, create×1, deinit×1, detach×1, free×1, socketPair×1, spawn×1 | `75efa35227427d615055a365834868b15a3a7d1a5b37f57de5da031dddf5af4f` |
 | `src/server/connection.zig` | alloc×1, close×9, create×5, deinit×6, destroy×1, free×5, open×1, pipe×1, readLineAllocMaybe×2, socketPair×3 | `35f3c58713f4748ddf785d37b3632f07f758dab636cbfc120afd3c54387aa9b7` |
 | `src/server/dispatch.zig` | deinit×8, free×4 | `53b8f0780fd42591a98c781a61ffa1708e3e1b15d27383ffcd7f3a17e7898938` |
-| `src/server/events.zig` | alloc×4, close×1, create×3, deinit×12, dupe×1, free×13 | `1898a802b035dcd07353b2ebcc0a4a68a5aef9bdb5d54d7e3261fe75d7d4cbeb` |
+| `src/server/events.zig` | alloc×4, close×1, create×3, deinit×14, dupe×1, free×14 | `9271e5b0bac80d9817d520184a45ce5e342b969c026338860ab770087abd0c54` |
 | `src/server/fuzz_hooks.zig` | close×4, create×3, deinit×3, dupe×4, free×3 | `acd5f4527a84d2efcb16f2ec1665658b9cfa9c5d5efd6e2a8eae10995b496a9a` |
 | `src/server/lifecycle.zig` | append×1, close×5, create×1, deinit×11, free×5, join×2, socketPair×1, spawn×2 | `d8cd11c68b37a1126c64f348f2425de58cc9a8e825a8abcfbc97ef7e691df4f5` |
 | `src/server/limits.zig` | none | `cf46f9350469d33fff6e56dd6f78234d66403fb2c9a00ebf1519c92278c202bb` |

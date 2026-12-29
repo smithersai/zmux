@@ -257,6 +257,27 @@ printf '%s\n%s\n' \
 - **Instant diagnosis:** Run `zmux doctor --json` whenever connections fail. It checks `cliVersion`, `socketPath`, `socketPathOk`, `parentMode`, `parentOwnedBySelf`, `parentSecure`, `daemonBinaryFound`, `daemonReachable`, `daemonVersion`, `versionMatches`, and live pane/connection counters without spawning a daemon.
 - **Human observation alongside an agent:** Humans can watch any agent pane live without interfering using `zmux attach <name> --readonly --replay vt`.
 
+### Interpreting `daemonProbe`
+
+Run `zmux doctor --json` to check the configured socket without starting a daemon. The probe allows 500 ms to connect and one second for `daemon.ping`. Use `daemonProbe` to decide what to do when `daemonReachable` is false.
+
+| `daemonProbe` | What to check |
+| --- | --- |
+| `ok` | The ping was valid. Check `versionMatches` and the live counters. |
+| `absent` | No listener answered at this path. Check `socketPath` before starting a daemon. |
+| `rejected` | The daemon reached its connection limit. Close idle clients and retry. |
+| `timeout` | The connect or ping deadline expired. Check load and retry before assuming the daemon stopped. |
+| `invalid_path` | The probe skipped an invalid path. Check the length and remove any trailing slash. |
+| `unverified` | Check the peer UID and managed directory owner and permissions. |
+| `connect_error` | Check access to the socket and its parent directory. |
+| `io_error` | The connection failed during the ping. Check the daemon logs. |
+| `rpc_error` | The daemon returned an RPC error. Check the daemon logs and version. |
+| `malformed` | The reply failed validation. Verify that the path belongs to a compatible zmux daemon. |
+
+Only `ok` sets `daemonReachable` to true. Ignore zero counters for failed probes. On success, `rejectedConnections` counts past refusals, while `rejected` describes this probe. A v0.4.0 daemon can omit the newer counters, which then default to zero. When upgrading a script, keep checking `daemonReachable` if an older CLI omits `daemonProbe`.
+
+If `droppedEvents` rises, check the daemon log. For lifecycle broadcasts, pane output and direct detach notices, the daemon counts a preparation failure once before delivery to registered listeners. A closing client can remain registered until it disconnects. It rate-limits `event_preparation_failed` warnings, so the counter can grow faster than the log. A `client_output_dropped` warning points to a slow reader.
+
 ## Related documentation
 
 - Agent skill file: [`SKILL.md`](../SKILL.md) (mirrored at [`skills/zmux/SKILL.md`](../skills/zmux/SKILL.md))

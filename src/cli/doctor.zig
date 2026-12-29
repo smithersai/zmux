@@ -15,6 +15,20 @@ const rpc = @import("rpc.zig");
 
 const test_io = std.testing.io;
 
+/// Stable doctor outcomes. Only a validated ping makes the daemon reachable.
+pub const DaemonProbe = enum {
+    invalid_path,
+    absent,
+    timeout,
+    unverified,
+    connect_error,
+    io_error,
+    rejected,
+    rpc_error,
+    malformed,
+    ok,
+};
+
 /// Complete diagnostic snapshot gathered by `zmux doctor`.
 pub const DoctorReport = struct {
     cli_version: []const u8 = protocol.version,
@@ -30,6 +44,7 @@ pub const DoctorReport = struct {
     daemon_bin: ?[]u8 = null,
     daemon_bin_found: bool = false,
     daemon_reachable: bool = false,
+    daemon_probe: DaemonProbe = .invalid_path,
     daemon_version: ?[]u8 = null,
     version_matches: bool = false,
     daemon_pid: ?u64 = null,
@@ -69,10 +84,11 @@ pub fn run(
 /// Inspect local zmux environment and optional live daemon without spawning anything.
 pub fn inspect(allocator: std.mem.Allocator, io: std.Io, explicit_socket: ?[]const u8) !DoctorReport {
     const path = try socket_path_mod.resolveUnvalidated(allocator, explicit_socket, socket_path_mod.processEnv);
-    errdefer allocator.free(path);
     const parent_slice = std.fs.path.dirname(path) orelse "/";
-    const parent_dir = try allocator.dupe(u8, parent_slice);
-    errdefer allocator.free(parent_dir);
+    const parent_dir = allocator.dupe(u8, parent_slice) catch |err| {
+        allocator.free(path);
+        return err;
+    };
 
     const path_ok = if (socket_path_mod.validate(path)) |_| true else |_| false;
     var report: DoctorReport = .{
@@ -118,28 +134,111 @@ fn inspectDaemonBinary(allocator: std.mem.Allocator, io: std.Io, report: *Doctor
 }
 
 fn inspectLiveDaemon(allocator: std.mem.Allocator, io: std.Io, report: *DoctorReport) !void {
-    const deadline = sys.monotonicMs() + 500;
-    const fd = rpc.tryConnectPeerVerified(io, report.socket_path, deadline) catch return;
+    const fd = rpc.connectVerified(null, report.socket_path, sys.monotonicMs() + 500) catch |err| {
+        report.daemon_probe = switch (err) {
+            error.ConnectionRefused, error.FileNotFound => .absent,
+            error.Timeout, error.ConnectionTimedOut => .timeout,
+            error.UnverifiedPeer => .unverified,
+            else => .connect_error,
+        };
+        return;
+    };
     var client = rpc.RpcClient.initFromFd(allocator, io, fd);
     defer client.deinit();
+    try inspectPing(&client, report, 1_000);
+}
 
-    const resp = rpc.ping(&client, 1_000) catch return;
-    defer resp.deinit(allocator);
-    if (resp.rpcError() != null) return;
+fn inspectPing(client: *rpc.RpcClient, report: *DoctorReport, timeout_ms: i64) !void {
+    report.daemon_probe = probePing(client, report, timeout_ms) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.ReadTimeout, error.WriteTimeout => .timeout,
+        error.MessageTooLarge => .malformed,
+        else => .io_error,
+    };
+    report.daemon_reachable = report.daemon_probe == .ok;
+}
 
-    const res = resp.result();
-    report.daemon_reachable = true;
-    if (connect_wire.jsonObjectString(res, "version")) |ver| {
-        report.daemon_version = try allocator.dupe(u8, ver);
-        report.version_matches = std.mem.eql(u8, ver, protocol.version);
+// A fresh connection has one outstanding request. Unlike the general RPC
+// client, diagnose malformed frames immediately instead of waiting past them.
+fn probePing(client: *rpc.RpcClient, report: *DoctorReport, timeout_ms: i64) !DaemonProbe {
+    assert(client.next_id == 1);
+    const alloc = client.allocator;
+    const frame = try connect_wire.buildFrame(alloc, 1, "daemon.ping", .{});
+    defer alloc.free(frame);
+    const deadline = rpc.Deadline.fromNow(client.io, timeout_ms);
+    try rpc.sendRequest(client.fd, frame, deadline);
+    // A lifecycle event may precede the ping. Match the daemon's serialized
+    // event limit, then apply the smaller budget only to the reply itself.
+    const max_event_bytes = 1024 * 1024;
+    const max_ping_bytes = 4096;
+    while (deadline.remainingMs() > 0) {
+        const line = try client.reader.readLineAllocMaybeTimeout(
+            alloc,
+            client.io,
+            client.fd,
+            max_event_bytes,
+            deadline.timeout(),
+        ) orelse return .io_error;
+        defer alloc.free(line);
+        if (!std.mem.endsWith(u8, line, "\n")) return .malformed;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return .malformed,
+        };
+        defer parsed.deinit();
+        const msg = parsed.value;
+        if (!connect_wire.jsonAnyStringEquals(msg, &.{"jsonrpc"}, "2.0")) return .malformed;
+        const id = msg.object.get("id") orelse {
+            if (msg.object.contains("result") or msg.object.contains("error")) return .malformed;
+            if (connect_wire.jsonObjectString(msg, "method") != null) continue;
+            return .malformed;
+        };
+        if (line.len > max_ping_bytes or msg.object.contains("method")) return .malformed;
+        if (id != .null and (id != .integer or id.integer != 1)) return .malformed;
+        if (msg.object.get("error")) |err| {
+            if (msg.object.contains("result")) return .malformed;
+            const code = connect_wire.jsonField(err, "code");
+            if (code != .integer or connect_wire.jsonObjectString(err, "message") == null) return .malformed;
+            const data = connect_wire.jsonField(err, "data");
+            // Admission failures precede request dispatch and carry a null ID.
+            if (id == .null and code.integer == protocol.ErrorCode.session_error and
+                connect_wire.jsonAnyStringEquals(data, &.{"kind"}, "limit")) return .rejected;
+            return .rpc_error;
+        }
+        if (id == .null) return .malformed;
+        return recordPing(alloc, report, connect_wire.jsonField(msg, "result"));
     }
-    report.daemon_pid = connect_wire.jsonUnsigned(res, "pid");
-    report.sessions = connect_wire.jsonUnsigned(res, "sessions") orelse 0;
-    report.panes = connect_wire.jsonUnsigned(res, "panes") orelse 0;
-    report.live_panes = connect_wire.jsonUnsigned(res, "livePanes") orelse 0;
-    report.connections = connect_wire.jsonUnsigned(res, "connections") orelse 0;
-    report.dropped_events = connect_wire.jsonUnsigned(res, "droppedEvents") orelse 0;
-    report.rejected_connections = connect_wire.jsonUnsigned(res, "rejectedConnections") orelse 0;
+    return .timeout;
+}
+
+fn recordPing(alloc: std.mem.Allocator, report: *DoctorReport, res: std.json.Value) !DaemonProbe {
+    const ver = connect_wire.requiredString(res, "version") catch return .malformed;
+    if (ver.len > 64) return .malformed;
+    const version = std.SemanticVersion.parse(ver) catch return .malformed;
+    _ = connect_wire.requiredString(res, "socketPath") catch return .malformed;
+    const pid = connect_wire.jsonUnsigned(res, "pid") orelse return .malformed;
+    if (pid == 0 or pid > std.math.maxInt(i32)) return .malformed;
+    const sessions = connect_wire.jsonUnsigned(res, "sessions") orelse return .malformed;
+    const panes = connect_wire.jsonUnsigned(res, "panes") orelse return .malformed;
+    // The four additional counters first appeared in v0.5.0.
+    const legacy = version.major == 0 and version.minor < 5;
+    const fields = [_][]const u8{ "livePanes", "connections", "droppedEvents", "rejectedConnections" };
+    var counts: [fields.len]u64 = undefined;
+    for (fields, &counts) |key, *count| {
+        count.* = connect_wire.jsonUnsigned(res, key) orelse
+            if (legacy and !res.object.contains(key)) 0 else return .malformed;
+    }
+
+    report.daemon_version = try alloc.dupe(u8, ver);
+    report.version_matches = std.mem.eql(u8, ver, protocol.version);
+    report.daemon_pid = pid;
+    report.sessions = sessions;
+    report.panes = panes;
+    report.live_panes = counts[0];
+    report.connections = counts[1];
+    report.dropped_events = counts[2];
+    report.rejected_connections = counts[3];
+    return .ok;
 }
 
 /// Format a `DoctorReport` as a concise human-readable diagnostic checklist.
@@ -175,7 +274,8 @@ pub fn formatHuman(allocator: std.mem.Allocator, report: *const DoctorReport) ![
     if (report.daemon_reachable) {
         const ver_tag = if (report.version_matches) "[ok]  " else "[warn]";
         try w.print(
-            "{s} daemon live: pid={d} version={s} sessions={d} panes={d} livePanes={d} connections={d} dropped={d}\n",
+            "{s} daemon live: pid={d} version={s} sessions={d} panes={d} livePanes={d} connections={d} " ++
+                "dropped={d} rejected={d}\n",
             .{
                 ver_tag,
                 report.daemon_pid orelse 0,
@@ -185,10 +285,22 @@ pub fn formatHuman(allocator: std.mem.Allocator, report: *const DoctorReport) ![
                 report.live_panes,
                 report.connections,
                 report.dropped_events,
+                report.rejected_connections,
             },
         );
     } else {
-        try w.writeAll("[info] daemon live: not running at socket (will auto-spawn on attach)\n");
+        try w.writeAll(switch (report.daemon_probe) {
+            .absent => "[info] daemon live: no listener at socket\n",
+            .invalid_path => "[fail] daemon probe skipped: invalid socket path\n",
+            .timeout => "[warn] daemon probe timed out connecting or waiting for ping\n",
+            .unverified => "[fail] cannot verify daemon peer or socket directory\n",
+            .connect_error => "[fail] cannot connect to daemon socket\n",
+            .io_error => "[warn] daemon connection failed during ping\n",
+            .rejected => "[warn] daemon connection limit reached, close idle clients and retry\n",
+            .rpc_error => "[warn] daemon returned an RPC error for ping\n",
+            .malformed => "[warn] malformed daemon ping reply\n",
+            .ok => return error.InvalidReport,
+        });
     }
     return out.toOwnedSlice();
 }
@@ -210,6 +322,7 @@ pub fn formatJson(allocator: std.mem.Allocator, report: *const DoctorReport) ![]
         .daemonBinary = report.daemon_bin,
         .daemonBinaryFound = report.daemon_bin_found,
         .daemonReachable = report.daemon_reachable,
+        .daemonProbe = @tagName(report.daemon_probe),
         .daemonVersion = report.daemon_version,
         .versionMatches = report.version_matches,
         .daemonPid = report.daemon_pid,
@@ -224,12 +337,17 @@ pub fn formatJson(allocator: std.mem.Allocator, report: *const DoctorReport) ![]
 
 test "doctor inspect and formatters produce valid JSON and readable checklist" {
     const alloc = std.testing.allocator;
-    var report = try inspect(alloc, test_io, "/tmp/zmux-doctor-nonexistent.sock");
+    const dir = try @import("../sys/fs.zig").TestDir.create("doctor");
+    defer dir.remove(&.{});
+    var buf: [128]u8 = undefined;
+    const path = dir.join(&buf, "missing.sock");
+    var report = try inspect(alloc, test_io, path);
     defer report.deinit(alloc);
 
     try std.testing.expect(report.socket_path_ok);
     try std.testing.expect(report.parent_exists);
     try std.testing.expect(!report.daemon_reachable);
+    try std.testing.expectError(error.FileNotFound, sys.statAt(sys.cwd_fd, path, false));
 
     const human = try formatHuman(alloc, &report);
     defer alloc.free(human);
@@ -242,4 +360,138 @@ test "doctor inspect and formatters produce valid JSON and readable checklist" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(protocol.version, parsed.value.object.get("cliVersion").?.string);
     try std.testing.expectEqual(false, parsed.value.object.get("daemonReachable").?.bool);
+    try std.testing.expectEqualStrings("absent", parsed.value.object.get("daemonProbe").?.string);
+}
+
+test "doctor skips invalid socket paths" {
+    const alloc = std.testing.allocator;
+    const long_path: [sys.max_unix_path_len]u8 = @splat('x');
+    var report = try inspect(alloc, test_io, "/" ++ long_path);
+    defer report.deinit(alloc);
+    try std.testing.expect(!report.socket_path_ok);
+    try std.testing.expectEqual(DaemonProbe.invalid_path, report.daemon_probe);
+}
+
+fn expectProbe(reply: []const u8, expected: DaemonProbe, human_hint: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const pair = try sys.socketPair();
+    var client = rpc.RpcClient.initFromFd(alloc, test_io, pair[0]);
+    defer client.deinit();
+    var closed = false;
+    defer if (!closed) sys.close(pair[1]);
+    try sys.setNonBlocking(client.fd);
+    try sys.sendAll(pair[1], reply);
+    const truncated = reply.len != 0 and !std.mem.endsWith(u8, reply, "\n");
+    if (expected == .rejected or expected == .io_error or truncated) {
+        sys.close(pair[1]);
+        closed = true;
+    }
+    var path = "/tmp/sock".*;
+    var report: DoctorReport = .{
+        .socket_path = &path,
+        .socket_len = path.len,
+        .socket_path_ok = true,
+        .parent_dir = path[0..4],
+    };
+    defer if (report.daemon_version) |ver| alloc.free(ver);
+    try inspectPing(&client, &report, if (expected == .timeout) 20 else 1000);
+    try std.testing.expectEqual(expected, report.daemon_probe);
+
+    const human = try formatHuman(alloc, &report);
+    defer alloc.free(human);
+    const json = try formatJson(alloc, &report);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, human, human_hint) != null);
+    for ([_][]const u8{ human, json }) |output| {
+        try std.testing.expect(std.mem.indexOf(u8, output, "PRIVATE") == null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "no listener") == null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings(@tagName(expected), obj.get("daemonProbe").?.string);
+    try std.testing.expectEqual(expected == .ok, obj.get("daemonReachable").?.bool);
+    const counters = [_][]const u8{
+        "sessions",
+        "panes",
+        "livePanes",
+        "connections",
+        "droppedEvents",
+        "rejectedConnections",
+    };
+    var counts: [counters.len]i64 = @splat(0);
+    if (expected != .ok) {
+        try std.testing.expect(obj.get("daemonVersion").? == .null);
+        try std.testing.expect(obj.get("daemonPid").? == .null);
+    } else {
+        const current = std.mem.eql(u8, protocol.version, report.daemon_version.?);
+        try std.testing.expectEqualStrings(report.daemon_version.?, obj.get("daemonVersion").?.string);
+        try std.testing.expectEqual(current, obj.get("versionMatches").?.bool);
+        try std.testing.expectEqual(42, obj.get("daemonPid").?.integer);
+        counts = if (current) .{ 2, 3, 2, 5, 6, 7 } else .{ 2, 3, 0, 0, 0, 0 };
+    }
+    for (counters, counts) |key, count| try std.testing.expectEqual(count, obj.get(key).?.integer);
+}
+
+test "doctor distinguishes a queued connection limit rejection from other failures" {
+    const limit = ",\"error\":{\"code\":-32000,\"message\":\"LimitExceeded\"," ++
+        "\"data\":{\"kind\":\"limit\",\"detail\":\"PRIVATE\"}}}\n";
+    try expectProbe("{\"jsonrpc\":\"2.0\",\"id\":null" ++ limit, .rejected, "connection limit");
+    try expectProbe("{\"jsonrpc\":\"2.0\",\"id\":1" ++ limit, .rpc_error, "RPC error");
+    try expectProbe(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"PRIVATE\"}}\n",
+        .rpc_error,
+        "RPC error",
+    );
+    try expectProbe("", .timeout, "timed out");
+    try expectProbe("", .io_error, "connection failed");
+}
+
+test "doctor enforces the ping frame limit including the terminating newline" {
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"PRIVATE\"}}";
+    const padding: [4096 - reply.len - 1]u8 = @splat(' ');
+    try expectProbe(reply ++ padding ++ "\n", .rpc_error, "RPC error");
+    try expectProbe(reply ++ padding ++ " \n", .malformed, "malformed");
+    try expectProbe(reply, .malformed, "malformed");
+}
+
+test "doctor diagnoses malformed frames without exposing reply content or partial counters" {
+    for ([_][]const u8{
+        "PRIVATE\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"pane_output\",\"result\":null}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"pane_output\",\"error\":{\"code\":-32603,\"message\":\"PRIVATE\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.4.0\",\"pid\":42," ++
+            "\"socketPath\":\"/PRIVATE\",\"sessions\":2,\"panes\":3,\"connections\":-1}}\n",
+    }) |reply| try expectProbe(reply, .malformed, "malformed");
+}
+
+test "doctor validates ping counters and tolerates v0.4.0 without newer telemetry" {
+    const base = "\",\"pid\":42,\"socketPath\":\"/PRIVATE\",\"sessions\":2,\"panes\":3";
+    const start = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"";
+    const modern = start ++ protocol.version ++ base ++
+        ",\"livePanes\":2,\"connections\":5,\"droppedEvents\":6,\"rejectedConnections\":7}}\n";
+    try expectProbe(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"pane_output\",\"params\":{\"data\":\"PRIVATE\"}}\n" ++ modern,
+        .ok,
+        "[ok]   daemon live: pid=42 version=" ++ protocol.version ++
+            " sessions=2 panes=3 livePanes=2 connections=5 dropped=6 rejected=7",
+    );
+    const cwd: [4096]u8 = @splat('x');
+    try expectProbe(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"pane_cwd_changed\",\"params\":{\"cwd\":\"" ++ cwd ++ "\"}}\n" ++ modern,
+        .ok,
+        "[ok]   daemon live: pid=42",
+    );
+    try expectProbe(start ++ "0.4.0" ++ base ++ "}}\n", .ok, "[warn] daemon live: pid=42 version=0.4.0");
+    try expectProbe(start ++ "0.4.0\\u001bPRIVATE" ++ base ++ "}}\n", .malformed, "malformed");
+    try expectProbe(start ++ protocol.version ++ base ++ "}}\n", .malformed, "malformed");
+    try expectProbe(
+        start ++ protocol.version ++ base ++
+            ",\"livePanes\":2,\"connections\":5,\"droppedEvents\":6,\"rejectedConnections\":null}}\n",
+        .malformed,
+        "malformed",
+    );
 }
