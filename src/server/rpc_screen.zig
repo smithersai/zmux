@@ -518,9 +518,11 @@ test "RPC: oversized cells with scrollback return LimitExceeded and keep serving
     var client = try ts.TestClient.start(&server);
     defer client.stop();
 
-    // 300 rows of 511 cells exceed the response cap and are one cell short of the pane width.
+    // Keep 300 rows of 511 cells, one short of the pane width. REP expands
+    // one zero into 510 so setup need not push 150 KiB through the PTY
+    // before the wait deadline. Each row still ends in a single seven.
     try client.send("{\"id\":1,\"method\":\"session.create\",\"params\":{\"shell\":\"/bin/sh\"," ++
-        "\"command\":\"i=0; while [ $i -lt 300 ]; do printf '%0511d\\\\n' 7; i=$((i+1)); done; " ++
+        "\"command\":\"i=0; while [ $i -lt 300 ]; do printf '0\\\\033[509b7\\\\n'; i=$((i+1)); done; " ++
         "printf DONE; exec cat\",\"rows\":2,\"cols\":512}}\n");
     var created = try client.response(1);
     defer created.deinit();
@@ -547,5 +549,10 @@ test "RPC: oversized cells with scrollback return LimitExceeded and keep serving
         "\"includeCells\":true,\"includeScrollback\":2}}}}\n", .{pane_id});
     var small = try client.response(5);
     defer small.deinit();
-    try std.testing.expectEqual(@as(usize, 4), (try ts.resultOf(&small)).get("cells").?.array.items.len);
+    const rows = (try ts.resultOf(&small)).get("cells").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), rows.len);
+    const first = rows[0].array.items;
+    try std.testing.expect(first.len >= 511);
+    for (first[0..510]) |cell| try std.testing.expectEqualStrings("0", cell.object.get("char").?.string);
+    try std.testing.expectEqualStrings("7", first[510].object.get("char").?.string);
 }

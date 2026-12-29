@@ -411,6 +411,11 @@ pub const Grid = struct {
             if (copy_cols > 0 and dst_row[copy_cols - 1].width == 2 and copy_cols == c) {
                 dst_row[copy_cols - 1] = Cell.blank;
             }
+            // A one-column grid stores wide glyphs as one cell. Wider grids
+            // cannot show that, so blank it like a glyph cut by shrinking.
+            if (self.cols == 1 and c > 1 and dst_row[0].width == 1 and style_mod.wcwidth(dst_row[0].cp) == 2) {
+                dst_row[0] = Cell.blank;
+            }
             bufs.wrapped[dst_r] = self.wrapped[shift + dst_r] and (c == self.cols);
         }
 

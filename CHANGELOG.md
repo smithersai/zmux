@@ -4,7 +4,14 @@
 
 - Include failures to prepare lifecycle broadcasts, pane output and detach notices in the `droppedEvents` counter reported by `daemon.ping` and `zmux doctor`.
 - `zmux doctor` distinguishes connection limits, timeouts, RPC failures and malformed replies from a missing listener. JSON reports add `daemonProbe` and preserve the existing fields.
+
+## [0.5.4] - 2026-12-28
+
 - Keep delivering notifications and replies when a synchronous Python listener raises an exception.
+- Reattach to the same screen after a one-column pane that showed a wide character grows, and after the alternate screen changes origin mode.
+- Restore a pending line wrap on reattach and when a program leaves the alternate screen, so the next character lands on the correct row.
+- Return large scrollback cell responses faster by encoding each run of identical cells once.
+- Restore keyboard navigation in the TypeScript SDK's browser demo and keep its replies separate across reconnects.
 
 ## [0.5.3] - 2026-12-27
 
