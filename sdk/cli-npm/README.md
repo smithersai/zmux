@@ -13,7 +13,7 @@ zig build
 ZMUX_BIN="$PWD/zig-out/bin/zmux" node sdk/cli-npm/bin/zmux.mjs --version
 ```
 
-This prints the native binary's version. If `ZMUX_BIN` points to a missing or non-executable file, the launcher stops. Correct the path or unset the variable before retrying.
+This prints the native binary's version. If `ZMUX_BIN` points to a missing or non-executable file, the launcher exits with status 1 even when a usable binary is on `PATH`. Correct the path or unset the variable before retrying.
 
 Once the package is available in your registry, run via `bunx` or `npx`.
 
@@ -36,7 +36,7 @@ On each invocation, the launcher resolves the native `zmux` binary in this order
 1. Explicit `ZMUX_BIN` environment variable if set
 2. An existing native `zmux` executable on `PATH` (skipping this launcher wrapper to avoid recursion)
 3. The cached binary under `~/.cache/zmux/bin/<version>/zmux` (or `$ZMUX_CACHE_DIR/bin/<version>/zmux`)
-4. First-run download from GitHub Releases for your host target (`linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64`), verified against `SHA256SUMS` before extraction and atomic installation into the cache directory
+4. If the cache has no executable, a download from GitHub Releases for your host target (`linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64`), verified against `SHA256SUMS` before extraction and atomic installation into the cache directory
 
 Any sibling `zmuxd` and `zmux-connect` binaries inside the verified tarball are installed alongside `zmux` so daemon auto-spawning works immediately.
 

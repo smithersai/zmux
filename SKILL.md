@@ -77,9 +77,13 @@ brew install https://github.com/smithersai/zmux/releases/latest/download/zmux.rb
 # Nix flakes
 nix run github:smithersai/zmux -- doctor --json
 
-# Zero-install Node/Bun launcher (downloads and SHA-256 verifies native binaries on first run)
+# Run the Node or Bun launcher
 bunx @smithers/zmux-cli doctor --json
 ```
+
+The launcher uses `ZMUX_BIN` first. If that path is missing or not executable, it exits with status 1.
+Without an override, it looks for a native `zmux` on `PATH`, then in the versioned cache.
+Only a download triggers SHA-256 verification.
 
 ### Register the native MCP server (`zmux mcp`)
 

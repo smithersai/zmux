@@ -1,0 +1,26 @@
+{
+  "README.md": [
+    "sdk/cli-npm/test/options.test.mjs",
+    "sdk/cli-npm/test/launcher.test.mjs",
+    "scripts/skill-sync.test.mjs"
+  ],
+  "SKILL.md": [
+    "sdk/cli-npm/test/options.test.mjs",
+    "sdk/cli-npm/test/launcher.test.mjs",
+    "scripts/skill-sync.test.mjs"
+  ],
+  "skills/zmux/SKILL.md": [
+    "sdk/cli-npm/test/options.test.mjs",
+    "sdk/cli-npm/test/launcher.test.mjs",
+    "scripts/skill-sync.test.mjs"
+  ],
+  "docs/agents.md": [
+    "sdk/cli-npm/test/options.test.mjs",
+    "sdk/cli-npm/test/launcher.test.mjs",
+    "scripts/skill-sync.test.mjs"
+  ],
+  "sdk/cli-npm/README.md": [
+    "sdk/cli-npm/test/options.test.mjs",
+    "sdk/cli-npm/test/launcher.test.mjs"
+  ]
+}
