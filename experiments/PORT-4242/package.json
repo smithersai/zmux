@@ -1,0 +1,17 @@
+{
+  "name": "port-4242-pane-log",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc -p .",
+    "test": "node --test test/*.test.ts",
+    "bench": "node bench/run.ts"
+  },
+  "dependencies": {
+    "effect": "4.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "26.4.1",
+    "typescript": "5.9.3"
+  }
+}

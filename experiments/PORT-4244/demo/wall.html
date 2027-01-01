@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zmux wall</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0d0f12; color: #d6d9de; font: 14px system-ui, sans-serif; }
+  header { padding: 8px 12px; display: flex; gap: 16px; }
+  main { display: grid; gap: 8px; padding: 8px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+  section { background: #15181d; border: 1px solid #2a2f37; border-radius: 6px; overflow: hidden; outline: none; }
+  section:focus { grid-column: 1 / -1; border-color: #6aa9ff; order: -1; }
+  h2 { font-size: 12px; font-weight: 500; margin: 0; padding: 4px 8px; background: #1c2027; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  pre { margin: 0; padding: 4px 8px; font: 5px/1.25 ui-monospace, monospace; }
+  section:focus pre { font-size: 13px; }
+  pre div { white-space: pre; min-height: 1.25em; }
+  .cursor { outline: 1px solid #6aa9ff; }
+</style>
+<header><strong>zmux wall</strong><span id="status" role="status">connecting</span></header>
+<main id="wall"></main>
+<script type="module" src="/wall.js"></script>
+</html>
